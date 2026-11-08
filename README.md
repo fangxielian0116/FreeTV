@@ -67,6 +67,8 @@ npm run dev:h5
 
 在仓库打开 **Actions → Android APK → Run workflow**，选择 `main` 和目标 `both`、`phone` 或 `tv`。成功后在该次运行的 **Artifacts** 下载签名 APK。首次配置需要离线 AppKey、Android 签名 Secrets 和固定版本的 SDK 构建依赖。[GitHub Actions 配置说明](docs/github-actions.md)
 
+发布新版本时，先完成目标为 `both` 的打包，再运行 **Actions → Publish release**，填入该次打包的运行编号。发布工作流直接在云端校验两份 APK 的源码、版本、签名和摘要，上传后复核摘要，再公开 Release；无需在本机下载后转传。
+
 ### 本地构建签名 APK
 
 准备 **JDK 17+、Gradle 8.14.5、Android SDK Platform 36、Build Tools 36.0.0、DCloud Android 离线 SDK 5.26.82680_20260914**，以及与包名和签名证书匹配的离线 AppKey。签名和工具路径按详细说明配置。[本地构建与签名](docs/build.md#gradle-离线打包)
