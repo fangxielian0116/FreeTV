@@ -20,7 +20,6 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -37,13 +36,10 @@ import org.json.JSONObject
 import tv.danmaku.ijk.media.exo2.Exo2PlayerManager
 import tv.danmaku.ijk.media.exo2.IjkExo2MediaPlayer
 import java.io.File
-import java.util.IdentityHashMap
 
-private data class TransferSample(val began: Long, var bytes: Long = 0)
 private val cacheableMediaPath = Regex("\\.(ts|m4s|mp4|mkv|webm|aac|mp3)$", RegexOption.IGNORE_CASE)
 
-// A probe must not wait for cache index/disk locks held by the active stream.
-// Choose on every open so promotion keeps the prepared samples and future loads resume caching.
+// Fetch manifests and keys fresh; cache normal media segments.
 private class PlaybackDataSource(private val stats: EngineStats, private val network: DataSource.Factory, private val cached: DataSource.Factory): DataSource {
     private var current: DataSource? = null
     private val listeners = mutableListOf<TransferListener>()
@@ -51,8 +47,8 @@ private class PlaybackDataSource(private val stats: EngineStats, private val net
     override fun open(spec: DataSpec): Long {
         val manifest = if (spec.httpMethod == DataSpec.HTTP_METHOD_GET && spec.position == 0L && spec.length == C.LENGTH_UNSET.toLong() && spec.uri.path.orEmpty().endsWith(".m3u8", true)) stats.startup?.take(spec.uri.toString()) else null
         // Playlists and keys can carry short-lived URLs: retries must fetch them fresh.
-        val useCache = !stats.candidate && cacheableMediaPath.containsMatchIn(spec.uri.path.orEmpty())
-        val source = if (manifest != null) { stats.startupManifests++; stats.recordNetwork(manifest.bytes.size.toLong(), manifest.networkMs); PlaybackStartup.dataSource(manifest) } else (if (useCache) cached else network).createDataSource()
+        val useCache = cacheableMediaPath.containsMatchIn(spec.uri.path.orEmpty())
+        val source = if (manifest != null) { stats.startupManifests++; PlaybackStartup.dataSource(manifest) } else (if (useCache) cached else network).createDataSource()
         listeners.forEach { source.addTransferListener(it) }; current = source
         return source.open(spec)
     }
@@ -71,10 +67,11 @@ internal object PlayerCache {
     }
 }
 
-internal class EngineStats(@Volatile var candidate: Boolean) {
+internal class EngineStats {
     var startup: PlaybackStartup.Launch? = null
     @Volatile var startupManifests = 0
     @Volatile var firstFrame = false
+    @Volatile var stallEligible = false
     @Volatile var error = ""
     @Volatile var position = 0L
     @Volatile var duration = 0L
@@ -86,17 +83,12 @@ internal class EngineStats(@Volatile var candidate: Boolean) {
     @Volatile var rebufferCount = 0
     @Volatile var rebufferMs = 0L
     @Volatile var dropped = 0
-    @Volatile var networkBytes = 0L
-    @Volatile var networkMs = 0L
-    @Volatile var mediaBytes = 0L
-    @Volatile var mediaMs = 0L
     @Volatile var finalUrl = ""
     @Volatile var ignoreNextSeek = true
     @Volatile var seekGraceUntil = 0L
     @Volatile var snapshotAt = 0L
     @Volatile var initialSeekPending = false
     @Volatile var frameAt = 0L
-    private val mediaRanges = mutableListOf<Pair<Long, Long>>()
     var onSeek: (() -> Unit)? = null
     var onRetry: (() -> Unit)? = null
     private var bufferingAt = 0L
@@ -110,6 +102,7 @@ internal class EngineStats(@Volatile var candidate: Boolean) {
         buffered = player.totalBufferedDuration.coerceAtLeast(0L)
         player.videoFormat?.let { width = it.width.coerceAtLeast(0); height = it.height.coerceAtLeast(0) }
         state = when { error.isNotEmpty() -> "error"; player.playbackState == Player.STATE_ENDED -> "ended"; player.playbackState == Player.STATE_BUFFERING -> "buffering"; player.isPlaying -> "playing"; firstFrame && player.playbackState == Player.STATE_READY -> "paused"; else -> "loading" }
+        stallEligible = firstFrame && player.playWhenReady && !initialSeekPending && now > seekGraceUntil && player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
         if (player.isPlaying && position > lastPosition && now > seekGraceUntil) effectiveMs += elapsed
         if (state == "buffering" && firstFrame && player.playWhenReady && now > seekGraceUntil) {
             if (bufferingAt == 0L) bufferingAt = now
@@ -123,23 +116,7 @@ internal class EngineStats(@Volatile var candidate: Boolean) {
         rebufferMs = maxOf(recentStalls.maxOfOrNull { it.second } ?: 0L, waiting)
         lastPosition = position; lastTick = now; snapshotAt = now
     }
-    fun multiple(): Double? {
-        if (networkBytes <= 0L || networkMs <= 0L || mediaBytes <= 0L || mediaMs <= 0L) return null
-        return (networkBytes.toDouble() / networkMs) / (mediaBytes.toDouble() / mediaMs)
-    }
-    @Synchronized fun recordNetwork(bytes: Long, elapsed: Long) { networkBytes += bytes; networkMs += elapsed.coerceAtLeast(1) }
-    @Synchronized fun recordMedia(bytes: Long, start: Long, end: Long) {
-        mediaBytes += bytes
-        mediaRanges.add(start to end)
-        val merged = mutableListOf<Pair<Long, Long>>()
-        for (range in mediaRanges.sortedBy { it.first }) {
-            val last = merged.lastOrNull()
-            if (last != null && range.first <= last.second) merged[merged.lastIndex] = last.first to maxOf(last.second, range.second) else merged.add(range)
-        }
-        mediaRanges.clear(); mediaRanges.addAll(merged)
-        mediaMs = merged.sumOf { it.second - it.first }
-    }
-    fun json(): JSONObject = JSONObject().put("firstFrame", firstFrame).put("effectiveSeconds", effectiveMs / 1000.0).put("rebufferCount", rebufferCount).put("rebufferMs", rebufferMs).put("width", width).put("height", height).put("bufferedSeconds", buffered / 1000.0).put("droppedFrames", dropped).put("networkMultiple", multiple() ?: JSONObject.NULL).put("finalUrl", finalUrl).put("startupManifests", startupManifests)
+    fun json(): JSONObject = JSONObject().put("firstFrame", firstFrame).put("stallEligible", stallEligible).put("effectiveSeconds", effectiveMs / 1000.0).put("rebufferCount", rebufferCount).put("rebufferMs", rebufferMs).put("width", width).put("height", height).put("bufferedSeconds", buffered / 1000.0).put("droppedFrames", dropped).put("finalUrl", finalUrl).put("startupManifests", startupManifests)
 }
 
 @UnstableApi
@@ -148,7 +125,6 @@ internal class PlaybackObserver(private val stats: EngineStats): AnalyticsListen
     override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) { stats.error = error.errorCodeName }
     override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) { stats.dropped += droppedFrames }
     override fun onLoadCompleted(eventTime: AnalyticsListener.EventTime, info: LoadEventInfo, data: MediaLoadData) {
-        if (data.dataType == C.DATA_TYPE_MEDIA && data.mediaEndTimeMs > data.mediaStartTimeMs && data.mediaStartTimeMs != C.TIME_UNSET) stats.recordMedia(info.bytesLoaded, data.mediaStartTimeMs, data.mediaEndTimeMs)
         if (data.dataType == C.DATA_TYPE_MANIFEST || info.uri.path?.contains(".m3u8") == true) stats.finalUrl = info.uri.toString()
     }
     override fun onPositionDiscontinuity(eventTime: AnalyticsListener.EventTime, oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -171,27 +147,17 @@ internal class FreeTVEngine(private val stats: EngineStats): Exo2PlayerManager()
     override fun initVideoPlayer(context: Context, message: Message, options: MutableList<VideoOptionModel>?, cache: ICacheManager?) {
         super.initVideoPlayer(context, message, options, cache)
         val model = message.obj as GSYModel
-        val http = DefaultHttpDataSource.Factory().setConnectTimeoutMs(if(stats.candidate) 4000 else 8000).setReadTimeoutMs(if(stats.candidate) 4000 else 8000).setAllowCrossProtocolRedirects(true).setDefaultRequestProperties(model.mapHeadData ?: emptyMap())
-        http.setTransferListener(object: TransferListener {
-            private val samples = IdentityHashMap<DataSource, TransferSample>()
-            @Synchronized override fun onTransferInitializing(source: DataSource, spec: DataSpec, network: Boolean) { if(network) samples[source] = TransferSample(SystemClock.elapsedRealtime()) }
-            @Synchronized override fun onTransferStart(source: DataSource, spec: DataSpec, network: Boolean) { if(network && !samples.containsKey(source)) samples[source] = TransferSample(SystemClock.elapsedRealtime()) }
-            @Synchronized override fun onBytesTransferred(source: DataSource, spec: DataSpec, network: Boolean, count: Int) { if(network) samples[source]?.let { it.bytes += count } }
-            @Synchronized override fun onTransferEnd(source: DataSource, spec: DataSpec, network: Boolean) { val sample = samples.remove(source); if(network && sample != null && sample.bytes > 0) stats.recordNetwork(sample.bytes, SystemClock.elapsedRealtime()-sample.began) }
-        })
+        val http = DefaultHttpDataSource.Factory().setConnectTimeoutMs(8000).setReadTimeoutMs(8000).setAllowCrossProtocolRedirects(true).setDefaultRequestProperties(model.mapHeadData ?: emptyMap())
         val app = context.applicationContext
         val cached = DataSource.Factory { CacheDataSource.Factory().setCache(PlayerCache.get(app)).setUpstreamDataSourceFactory(http).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR).createDataSource() }
         val dataSource = DataSource.Factory { PlaybackDataSource(stats,http,cached) }
         val wrapper = getMediaPlayer() as IjkExo2MediaPlayer
         wrapper.setCache(false)
         wrapper.setMediaSource(DefaultMediaSourceFactory(dataSource).createMediaSource(MediaItem.fromUri(model.url)))
-        // Normal playback uses Media3's standard thresholds. Only the hidden probe
-        // has a smaller preload budget, and still needs a decoded frame + 3s buffer.
-        if(stats.candidate) wrapper.setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(3000,12000,500,1000).build())
         fun attach(attempt: Int) {
             if(getMediaPlayer() !== wrapper) return
             val core = engine()
-            if(core != null) { if(stats.candidate) core.volume = 0f; core.addAnalyticsListener(observer); watched = core }
+            if(core != null) { core.addAnalyticsListener(observer); watched = core }
             else if(attempt < 80) main.postDelayed({ attach(attempt+1) }, if(attempt == 0) 0 else 50)
         }
         main.post { attach(0) }
@@ -217,9 +183,10 @@ internal class SlotManager(private val stats: EngineStats): GSYVideoBaseManager(
 internal class ScopedVideo(context: Context, val stats: EngineStats): StandardGSYVideoPlayer(context) {
     val manager = SlotManager(stats).also { it.initContext(context.applicationContext) }
     val playbackRequested: Boolean get() = !mPauseBeforePrepared && mCurrentState in listOf(CURRENT_STATE_PREPAREING,CURRENT_STATE_PLAYING,CURRENT_STATE_PLAYING_BUFFERING_START)
+    val playbackPaused: Boolean get() = mPauseBeforePrepared || mCurrentState == CURRENT_STATE_PAUSE
+    val rebuffering: Boolean get() = mCurrentState == CURRENT_STATE_PLAYING_BUFFERING_START &&
+        !mPauseBeforePrepared && mBackUpPlayingBufferState != CURRENT_STATE_PAUSE
     override fun getGSYVideoManager(): GSYVideoViewBridge = manager
-    fun suppressProbeFocus() { mAudioFocusManager = null }
-    fun activateFocus() { if(mAudioFocusManager == null) super.initAudioFocusManager(); mAudioFocusManager?.requestAudioFocus() }
     fun disposeFocus() { mAudioFocusManager?.abandonAudioFocus() }
     private var tv = false
     override fun setViewShowState(view:View?, visibility:Int) {super.setViewShowState(view,if(tv&&(view===mTopContainer||view===mBottomContainer||view===mStartButton||view===mBottomProgressBar))View.GONE else visibility)}

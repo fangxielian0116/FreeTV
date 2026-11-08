@@ -1,4 +1,4 @@
-param([switch]$ColdBoot, [switch]$Headless, [ValidateSet('auto','host','software','swiftshader','swangle')] [string]$Gpu = 'auto', [ValidateRange(1024,65535)] [int]$AdbServerPort = 5037)
+param([switch]$ColdBoot, [switch]$Headless, [ValidateSet('auto','host','software','swiftshader','swangle')] [string]$Gpu = 'swiftshader', [ValidateRange(1024,65535)] [int]$AdbServerPort = 5037)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $env:ANDROID_HOME = Join-Path $projectRoot '.tools\AndroidSDK'

@@ -27,7 +27,7 @@ internal class TVPlaybackControls(
     private val seek: (Long) -> Unit,
     previous: () -> Unit, next: () -> Unit,
     private val currentSpeed: () -> Float,
-    speed: () -> Unit, retry: () -> Unit
+    speed: () -> Unit, retry: () -> Unit, sourcePicker: () -> Unit, previousSource: (() -> Unit)? = null
 ): FrameLayout(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val unit = minOf(resources.displayMetrics.widthPixels / 960f, resources.displayMetrics.heightPixels / 540f)
@@ -100,6 +100,8 @@ internal class TVPlaybackControls(
             return button
         }
         button("上一集", previous); button("下一集", next)
+        button("换源", sourcePicker)
+        if(previousSource!=null)button("原来源",previousSource)
         speedButton = button(speedLabel()) { speed(); speedButton.text = speedLabel() }
         retryButton = button("重试", retry).apply { visibility = View.GONE }
         val help = TextView(context).apply { text = "左右快进退  ·  确认暂停 / 继续\n上下打开控制栏  ·  返回选集"; style(this, 13, 0xffabc1d7.toInt()); gravity = Gravity.END or Gravity.CENTER_VERTICAL }

@@ -2,11 +2,11 @@ import { reactive } from 'vue'
 import type { SourceDefinition } from '@/domain/catalog'
 import { BUILTIN_SOURCES, DEFAULT_SOURCE, SOURCE_PROXY, SOURCE_UPSTREAM, normalizeApi } from '@/domain/sources'
 import { extractSourceFeed, sha256 } from '@/domain/config-feed'
-import { rankSources, recordObservation, type SourceObservation } from '@/domain/ranking'
+import { orderedSources,withPolicySources,POLICY_SOURCE_DEFAULTS } from '@/domain/source-policy'
 import { readLocal, writeLocal } from './storage'
 import { requestText } from './http'
 interface Snapshot { sources: SourceDefinition[]; hash: string; checksum: string; etag: string; version: string; at: number }
-interface Preferences { currentId: string; mode: 'auto' | 'fixed'; seededAt: number }
+interface Preferences { defaultSourceId?: string; currentId?: string }
 const PREFIX = 'freetv:v3:'
 function valid(snapshot?: Snapshot): snapshot is Snapshot {
   return !!snapshot && Array.isArray(snapshot.sources) && snapshot.sources.length > 0 && snapshot.sources.length <= 128 && new Set(snapshot.sources.map(x => x.id)).size === snapshot.sources.length && snapshot.sources.every(x => { try { return typeof x.id === 'string' && !!x.id && typeof x.name === 'string' && Array.isArray(x.aliases) && Number.isFinite(x.prior) && x.prior >= 0 && x.prior <= 1 && !!normalizeApi(x.api) } catch { return false } }) && snapshot.checksum === sha256(JSON.stringify(snapshot.sources))
@@ -16,26 +16,18 @@ function loadSnapshot() {
   for (const slot of [active, active === 'A' ? 'B' : 'A']) { const snapshot = readLocal<Snapshot>(`${PREFIX}config:${slot}`); if (valid(snapshot)) return snapshot }
   return { sources: BUILTIN_SOURCES.map(x => ({ ...x, aliases: [...x.aliases] })), hash: '', checksum: '', etag: '', version: '内置', at: 0 }
 }
-const snapshot = loadSnapshot(), saved = readLocal<Preferences>(`${PREFIX}preferences`)
+const snapshot = loadSnapshot(), saved = readLocal<Preferences>(`${PREFIX}preferences`),initialSources=withPolicySources(snapshot.sources)
+const savedDefault=saved?.defaultSourceId||saved?.currentId
 export const sourceState = reactive({
-  sources: snapshot.sources, currentId: saved?.currentId || DEFAULT_SOURCE, mode: saved?.mode === 'fixed' ? 'fixed' as const : 'auto' as const,
-  seededAt: saved?.seededAt || Date.now(), observations: readLocal<SourceObservation[]>(`${PREFIX}observations`) || [],
+  sources: initialSources, defaultSourceId: orderedSources(initialSources).some(source=>source.id===savedDefault) ? savedDefault! : DEFAULT_SOURCE,
   syncing: false, syncAt: readLocal<number>(`${PREFIX}sync:at`) || 0, syncMessage: readLocal<string>(`${PREFIX}sync:message`) || '尚未检查', version: snapshot.version,
   online: true,
 })
-const cooling = new Map<string, number>()
-function preferences() { writeLocal(`${PREFIX}preferences`, { currentId: sourceState.currentId, mode: sourceState.mode, seededAt: sourceState.seededAt }) }
-export function sourceById(id: string) { return sourceState.sources.find(x => x.id === id) || BUILTIN_SOURCES.find(x => x.id === id) }
-export function currentSource() { return sourceById(sourceState.currentId) || sourceById(DEFAULT_SOURCE)! }
-export function selectSource(id: string, mode = sourceState.mode) { const source = sourceById(id); if (!source) throw new Error('片库配置已不可用'); sourceState.currentId = id; sourceState.mode = mode; preferences() }
-export function setSourceMode(mode: 'auto' | 'fixed') { sourceState.mode = mode; preferences() }
-export function rankings() { return rankSources(sourceState.sources, sourceState.observations, Date.now(), sourceState.seededAt) }
-export function candidates(excluded: Set<string>) { return rankings().map(x => x.source).filter(x => !excluded.has(x.id) && (cooling.get(x.id) || 0) <= Date.now()) }
-export function coolSource(id: string, ms = 60000) { cooling.set(id, Date.now() + ms) }
-export function observe(id: string, sourceId: string, reward: number, reason: string, weight = 1) {
-  if (!sourceState.online) return
-  sourceState.observations = recordObservation(sourceState.observations, { id, sourceId, reward, weight, reason, at: Date.now() }); writeLocal(`${PREFIX}observations`, sourceState.observations)
-}
+function preferences() { writeLocal(`${PREFIX}preferences`, { defaultSourceId: sourceState.defaultSourceId }) }
+export function sourceById(id: string) { return sourceState.sources.find(x => x.id === id) || POLICY_SOURCE_DEFAULTS.find(x=>x.id===id) || BUILTIN_SOURCES.find(x => x.id === id) }
+export function currentSource() { return sourceById(sourceState.defaultSourceId) || sourceById(DEFAULT_SOURCE)! }
+export function selectableSources() { return orderedSources(sourceState.sources) }
+export function selectSource(id: string) { const source = selectableSources().find(source=>source.id===id); if (!source) throw new Error('片库配置已不可用'); sourceState.defaultSourceId = id; preferences() }
 export function initializeSources() {
   preferences()
   if (typeof uni !== 'undefined') {
@@ -57,7 +49,7 @@ export function syncSources() {
       if (response.status === 304 || sha256(response.text) === snapshot.hash) sourceState.syncMessage = '已是最新配置'
       else {
         const sources = extractSourceFeed(response.text, sourceState.sources)
-        // Preserve identities referenced by history; removed entries cannot be chosen automatically.
+        // Preserve identities referenced by history; removed entries remain addressable by existing records.
         for (const old of sourceState.sources) if (!sources.some(x => x.id === old.id)) sources.push({ ...old, enabled: false })
         const next: Snapshot = { sources, hash: sha256(response.text), checksum: sha256(JSON.stringify(sources)), etag: response.headers.etag || '', version: /@version\s+([^\s]+)/.exec(response.text)?.[1] || '更新配置', at: Date.now() }
         if (!valid(next)) throw new Error('配置校验失败')

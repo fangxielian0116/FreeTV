@@ -27,9 +27,9 @@ export default {
     // move() works while paused: pause only disables the library's global key handlers.
     this.section='tv-'+Math.random().toString(36).slice(2)
     SpatialNavigation.add(this.section,{selector:[],enterTo:'last-focused',restrict:'self-only'})
-    this.pressed=false;this.deferredSelect=null;this.lastMove=0;this.active=this.latest?this.latest.active:true;this.native=false
+    this.pressed=false;this.deferredSelect=null;this.lastMove=0;this.navigationActive=this.latest?this.latest.active:true;this.native=false
     this.handle=(key,phase)=>{
-      if(!this.active)return
+      if(!this.navigationActive)return
       const select=[23,66,160,13].includes(key)
       if(select){
         if(phase==='down'&&!this.pressed){
@@ -47,17 +47,22 @@ export default {
         }
       }else if(phase==='down'){
         const direction=({19:'up',20:'down',21:'left',22:'right',37:'left',38:'up',39:'right',40:'down'})[key]
-        if(direction&&Date.now()-this.lastMove>=100){this.lastMove=Date.now();this.refresh();SpatialNavigation.move(direction);this.remember()}
+        if(direction&&Date.now()-this.lastMove>=100){this.lastMove=Date.now();const el=document.activeElement;if(el?.hasAttribute('data-tv-scrollable')&&['up','down'].includes(direction)){const before=el.scrollTop;el.scrollTop+=direction==='down'?80:-80;if(el.scrollTop!==before)return}this.refresh();SpatialNavigation.move(direction);this.remember()}
       }
     }
     this.browserDown=event=>{if(/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName||''))return;if([13,19,20,21,22,23,37,38,39,40,66,160].includes(event.keyCode)){event.preventDefault();event.stopImmediatePropagation();this.handle(event.keyCode,'down')}}
     this.browserUp=event=>{if(/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName||'')){if([13,23,66,160].includes(event.keyCode)){this.pressed=false;this.deferredSelect=null}return}if([13,19,20,21,22,23,37,38,39,40,66,160].includes(event.keyCode)){event.preventDefault();event.stopImmediatePropagation();this.handle(event.keyCode,'up')}}
     document.addEventListener('keydown',this.browserDown,true);document.addEventListener('keyup',this.browserUp,true)
-    this.focused=event=>{if(this.queryHasFocus()){this.pressed=false;return}if(this.root.contains(event.target)){this.remember();event.target.scrollIntoView({block:'nearest',inline:'nearest'})}}
+    this.focused=event=>{
+      if(this.queryHasFocus()){this.pressed=false;return}
+      if(!this.root.contains(event.target))return
+      this.remember()
+      if(!this.root.classList.contains('tv-search-editor'))event.target.scrollIntoView({block:'nearest',inline:'nearest'})
+    }
     this.root.addEventListener('focusin',this.focused)
     this.root.addEventListener('focusout',event=>{if(event.target.closest('.tv-query'))requestAnimationFrame(()=>this.refresh())})
     this.root.addEventListener('click',event=>{
-      if(this.active&&event.target.closest('[data-tv-id="system-input"]'))this.root.querySelector('.tv-query input')?.focus()
+      if(this.navigationActive&&event.target.closest('[data-tv-id="system-input"]'))this.root.querySelector('.tv-query input')?.focus()
     },true)
     this.observer=new MutationObserver(()=>{if(!this.scheduled){this.scheduled=true;requestAnimationFrame(()=>{this.scheduled=false;this.refresh()})}})
     this.observer.observe(this.root,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled','aria-disabled']})
@@ -66,7 +71,7 @@ export default {
     queryHasFocus(){const el=document.activeElement;return el&&this.root.contains(el)&&!!el.closest('.tv-query')},
     remember(){const el=document.activeElement;if(el&&this.root.contains(el)&&!this.queryHasFocus())this.saved=el.getAttribute('data-tv-focus')},
     refresh(){
-      if(!this.root||!this.active)return
+      if(!this.root||!this.navigationActive)return
       const modal=this.root.querySelector('.picker-sheet,.tv-modal,[role="dialog"]'), scope=modal||this.root
       if(modal!==this.modal){if(modal)this.beforeModal=this.saved;else if(this.modal)this.saved=this.beforeModal;this.modal=modal}
       const elements=[...scope.querySelectorAll('button,uni-button,input,uni-input input,[data-tv-focusable]')].filter(el=>!el.closest('.tv-query')&&!el.disabled&&!(el.hasAttribute('disabled')&&el.getAttribute('disabled')!=='false')&&el.getAttribute('aria-disabled')!=='true'&&el.getClientRects().length&&getComputedStyle(el).visibility!=='hidden')
@@ -78,7 +83,7 @@ export default {
       })
       SpatialNavigation.set(this.section,{selector:elements})
       if(this.queryHasFocus())return
-      const requested=this.pendingFocus&&elements.find(el=>el.getAttribute('data-tv-id')===this.pendingFocus.id)
+      const requested=this.pendingFocus&&elements.find(el=>el.getAttribute('data-tv-id')===this.pendingFocus.id||el.id===this.pendingFocus.id)
       if(requested){SpatialNavigation.focus(requested);this.pendingFocus=null;this.remember();return}
       const focused=document.activeElement
       if(!elements.includes(focused)){
@@ -90,7 +95,7 @@ export default {
       this.latest=value
       if(value.focusRequest&&value.focusRequest.token!==this.focusToken){this.focusToken=value.focusRequest.token;this.pendingFocus=value.focusRequest}
       if(!this.root)this.initialize()
-      this.active=value.active
+      this.navigationActive=value.active
       if(!this.root)return
       if(value.queryBlurRequest&&value.queryBlurRequest!==this.queryBlurRequest){
         this.queryBlurRequest=value.queryBlurRequest

@@ -15,6 +15,12 @@ export function normalizeTitle(value: string) {
     .replace(/[\s·・:：,，。.!！?？\-_—（）()【】\[\]《》'"“”]/g, '')
     .replace(/第([一二三四五六七八九十两\d]+)(季|部)/g, (_, n: string, unit: string) => `第${chineseNumber(n)}${unit}`)
 }
+// Providers may search descriptions/cast or append recommendations. Only title matches
+// and alternate names belong in a title search, including traditional Chinese aliases.
+export function matchesSearchTitle(item:Pick<CatalogItem,'title'|'aliases'>,keyword:string){
+  const query=normalizeTitle(keyword)
+  return !!query&&[item.title,...item.aliases].some(title=>normalizeTitle(title).includes(query))
+}
 function season(title: string) { const match = normalizeTitle(title).match(/第(\d+)(?:季|部)|(?:season|s)(\d{1,2})(?:$|e\d)/); return match ? Number(match[1] || match[2]) : undefined }
 const overlap = (a: string[], b: string[]) => a.map(normalizeTitle).filter(x => x && b.map(normalizeTitle).includes(x)).length
 export function sameWork(a: CatalogItem, b: CatalogItem, learnedAliases: string[] = []) {

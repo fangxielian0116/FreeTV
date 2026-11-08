@@ -21,8 +21,6 @@ import org.json.JSONArray;
 
 /** Runs inside the installed app. No exported debug endpoint is added to the release APK. */
 public class PlayerChecks extends Instrumentation {
-    private static final long VERIFY_MS = 12000;
-    private static final long COMMIT_MS = 5000;
     private final LinkedBlockingQueue<JSONObject> messages = new LinkedBlockingQueue<>();
     private Object bridge;
     private Method command;
@@ -54,6 +52,7 @@ public class PlayerChecks extends Instrumentation {
             if(!pending.isEmpty()){JSONObject value=new JSONObject(pending);if("fixture".equals(value.optString("sourceId"))&&"fixture".equals(value.optString("vodId")))preferences.edit().remove("pending").commit();}
             result.putString("stream","Only synthetic fixture pending progress was cleared\n");finish(Activity.RESULT_OK,result);
         }catch(Throwable error){result.putString("stream","Fixture cleanup failed: "+error+"\n");finish(Activity.RESULT_CANCELED,result);}return;}
+        if("restoreTestProgress".equals(arguments.getString("mode"))){try{restoreTestProgress();result.putString("stream","Verified test-affected progress recovery completed\n");finish(Activity.RESULT_OK,result);}catch(Throwable error){result.putString("stream","Progress recovery failed: "+error+"\n");finish(Activity.RESULT_CANCELED,result);}return;}
         if("exportTrace".equals(arguments.getString("mode"))){try{
             File trace=new File(getTargetContext().getExternalFilesDir(null),"startup-method-1.trace");
             android.content.ContentValues values=new android.content.ContentValues();String name="freetv-startup-"+System.currentTimeMillis()+".trace";
@@ -63,7 +62,7 @@ public class PlayerChecks extends Instrumentation {
             result.putString("stream","TRACE_EXPORT /sdcard/Download/FreeTV/"+name+"\n");finish(Activity.RESULT_OK,result);
         }catch(Throwable error){result.putString("stream","Trace export failed: "+error+"\n");finish(Activity.RESULT_CANCELED,result);}return;}
         try { runChecks(); result.putString("stream", "categories".equals(arguments.getString("mode"))?"FreeTV category/time checks passed\n":"startupCache".equals(arguments.getString("mode"))?"FreeTV startup warmup checks passed\n": "sources".equals(arguments.getString("mode"))||"reference".equals(arguments.getString("mode")) ? "Source sampling completed; inspect the individual result records\n" : "FreeTV native playback checks passed\n"); finish(Activity.RESULT_OK, result); }
-        catch (Throwable error) { result.putString("stream", "FreeTV native playback check failed: " + error + "\n"); finish(Activity.RESULT_CANCELED, result); }
+        catch (Throwable error) { try{saveUiScreenshot("failure-"+arguments.getString("mode","native"));}catch(Exception ignored){} result.putString("stream", "FreeTV native playback check failed: " + error + "\n"); finish(Activity.RESULT_CANCELED, result); }
     }
     private void check(boolean value, String message) { if (!value) throw new AssertionError(message); }
     private JSONObject request(String session, String path, double position) throws Exception {
@@ -143,25 +142,12 @@ public class PlayerChecks extends Instrumentation {
         long deadline = System.currentTimeMillis() + timeout;
         while (System.currentTimeMillis() < deadline) {
             next(deadline);
-            if (latest != null && session.equals(latest.optString("sessionId")) && "playing".equals(latest.optString("state")) && latest.optDouble("position") > 1) return latest;
+            if (latest != null && session.equals(latest.optString("sessionId")) && "playing".equals(latest.optString("state")) && latest.optDouble("position") > 1 && latest.getJSONObject("metrics").optBoolean("firstFrame")) return latest;
             if (latest != null && session.equals(latest.optString("sessionId")) && "error".equals(latest.optString("state"))) throw new AssertionError("Playback error: " + latest.optString("code"));
         }
         throw new AssertionError("No playing frame for " + session + "; last=" + latest);
     }
     private void note(String message) { Bundle status = new Bundle(); status.putString("stream", message + "\n"); sendStatus(1,status); }
-    private String candidateState(Activity activity) {
-        try {
-            Field candidate = activity.getClass().getDeclaredField("candidate"); candidate.setAccessible(true); Object slot = candidate.get(activity);
-            if (slot == null) return "no candidate";
-            Field statsField = slot.getClass().getDeclaredField("stats"); statsField.setAccessible(true); Object stats = statsField.get(slot);
-            JSONObject values = new JSONObject();
-            try { Field diagnostic = activity.getClass().getDeclaredField("lastCommitCheck"); diagnostic.setAccessible(true); values.put("commit",diagnostic.get(activity)); } catch (Exception ignored) { values.put("commit","old native class without commit diagnostics"); }
-            for (String key : new String[]{"state","position","buffered","firstFrame","frameAt","snapshotAt","error"}) {
-                try { Field field = stats.getClass().getDeclaredField(key); field.setAccessible(true); values.put(key,field.get(stats)); } catch (Exception ignored) {}
-            }
-            return values.toString();
-        } catch (Exception error) { return error.toString(); }
-    }
     private String screenText(android.view.accessibility.AccessibilityNodeInfo node) {
         if(node==null||!node.isVisibleToUser())return "";
         StringBuilder text=new StringBuilder();if(node.getText()!=null)text.append(node.getText()).append('\n');
@@ -261,6 +247,124 @@ public class PlayerChecks extends Instrumentation {
             }
         }return null;
     }
+    private android.webkit.WebView checkedWebView;
+    private JSONObject sourceUiDom(Activity activity,String selector) throws Exception {
+        if(activity==null)return new JSONObject();
+        java.util.List<android.webkit.WebView> views=new java.util.ArrayList<>();runOnMainSync(()->posterViews(activity.getWindow().getDecorView(),views));
+        String script="(function(){var e=document.querySelector("+JSONObject.quote(selector)+");if(!e)return JSON.stringify({total:0});var r=e.getBoundingClientRect(),s=document.querySelector('.source-picker-sheet'),l=document.querySelector('.picker-results');return JSON.stringify({total:1,x:r.x,y:r.y,w:r.width,h:r.height,pageWidth:innerWidth,pageHeight:innerHeight,elementScroll:e.scrollTop,elementScrollHeight:e.scrollHeight,elementHeight:e.clientHeight,text:e.textContent,sheetBottom:s?s.getBoundingClientRect().bottom:0,listBottom:l?l.getBoundingClientRect().bottom:0,listHeight:l?l.getBoundingClientRect().height:0,scrollY:l?Array.from(l.querySelectorAll('*')).reduce((n,x)=>n+x.scrollTop,l.scrollTop):0,focusedInside:!!s&&s.contains(document.activeElement),focusId:document.activeElement.getAttribute('data-tv-id')||document.activeElement.id,focusTransform:getComputedStyle(document.activeElement).transform,hasResume:!!document.querySelector('.detail-page .resume'),synopsisTop:document.querySelector('.tv-synopsis')?.getBoundingClientRect().top||0,episodeTop:document.querySelector('.episode-grid')?.getBoundingClientRect().top||0,favoriteWidth:document.querySelector('.favorite')?.getBoundingClientRect().width||0,groups:Array.from(e.querySelectorAll('.other-source')).map(x=>({name:x.querySelector('.section-title').textContent,count:x.querySelectorAll('.drama-card').length,more:!!x.querySelector('[data-tv-id=more-source-bf]')})),rows:s?Array.from(s.querySelectorAll('.picker-group,.picker-result')).map(x=>({heading:x.classList.contains('picker-group'),text:x.textContent})):[]})})()";
+        for(int index=views.size()-1;index>=0;index--){android.webkit.WebView web=views.get(index);if(!web.isShown())continue;LinkedBlockingQueue<String> values=new LinkedBlockingQueue<>();runOnMainSync(()->web.evaluateJavascript(script,values::offer));String raw=values.poll(2,TimeUnit.SECONDS);if(raw==null)continue;Object decoded=new org.json.JSONTokener(raw).nextValue();if(decoded instanceof String){JSONObject value=new JSONObject((String)decoded);if(value.optInt("total")>0){checkedWebView=web;return value;}}}
+        return new JSONObject().put("total",0);
+    }
+    private JSONObject sourceUiWait(java.util.concurrent.atomic.AtomicReference<Activity> visible,String selector,long timeout) throws Exception {
+        long until=System.currentTimeMillis()+timeout;JSONObject value=new JSONObject();do{value=sourceUiDom(visible.get(),selector);if(value.optInt("total")>0)return value;Thread.sleep(150);}while(System.currentTimeMillis()<until);throw new AssertionError("UI element missing: "+selector+"; "+value);
+    }
+    private void sourceUiTap(java.util.concurrent.atomic.AtomicReference<Activity> visible,String selector) throws Exception {
+        sourceUiWait(visible,selector,15000);android.webkit.WebView web=checkedWebView;
+        runOnMainSync(()->web.evaluateJavascript("document.querySelector("+JSONObject.quote(selector)+").scrollIntoView({block:'center'})",null));Thread.sleep(200);
+        JSONObject value=sourceUiDom(visible.get(),selector);int[] location=new int[2];runOnMainSync(()->web.getLocationOnScreen(location));
+        float scale=web.getWidth()/(float)value.getDouble("pageWidth"),x=location[0]+(float)(value.getDouble("x")+value.getDouble("w")/2)*scale,y=location[1]+(float)(value.getDouble("y")+value.getDouble("h")/2)*scale;
+        long at=android.os.SystemClock.uptimeMillis();sendPointerSync(android.view.MotionEvent.obtain(at,at,0,x,y,0));sendPointerSync(android.view.MotionEvent.obtain(at,at+40,1,x,y,0));Thread.sleep(500);
+    }
+    private void sourceUiInput(java.util.concurrent.atomic.AtomicReference<Activity> visible,String text) throws Exception {
+        sourceUiWait(visible,".search-input input",10000);android.webkit.WebView web=checkedWebView;
+        runOnMainSync(()->web.evaluateJavascript("(function(){var e=document.querySelector('.search-input input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,"+JSONObject.quote(text)+");e.dispatchEvent(new Event('input',{bubbles:true}))})()",null));Thread.sleep(500);
+        note("SOURCE_UI_INPUT Entered Chinese through the existing WebView input event");
+    }
+    private void sourceUiSwipe(java.util.concurrent.atomic.AtomicReference<Activity> visible) throws Exception {
+        JSONObject value=sourceUiDom(visible.get(),".picker-results");android.webkit.WebView web=checkedWebView;int[] location=new int[2];runOnMainSync(()->web.getLocationOnScreen(location));
+        float scale=web.getWidth()/(float)value.getDouble("pageWidth"),x=location[0]+(float)(value.getDouble("x")+value.getDouble("w")*.5)*scale,y=location[1]+(float)(value.getDouble("y")+value.getDouble("h")-16)*scale,dy=(float)(value.getDouble("h")-32)*scale;
+        long at=android.os.SystemClock.uptimeMillis();sendPointerSync(android.view.MotionEvent.obtain(at,at,0,x,y,0));
+        for(int index=1;index<=8;index++){Thread.sleep(40);sendPointerSync(android.view.MotionEvent.obtain(at,android.os.SystemClock.uptimeMillis(),2,x,y-dy*index/8,0));}
+        sendPointerSync(android.view.MotionEvent.obtain(at,android.os.SystemClock.uptimeMillis(),1,x,y-dy,0));Thread.sleep(500);
+    }
+    private void runSourceUiChecks() throws Exception {
+        final java.util.concurrent.atomic.AtomicReference<Activity> visible=new java.util.concurrent.atomic.AtomicReference<>();
+        android.app.Application application=(android.app.Application)getTargetContext().getApplicationContext();
+        android.app.Application.ActivityLifecycleCallbacks observer=(android.app.Application.ActivityLifecycleCallbacks)Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{android.app.Application.ActivityLifecycleCallbacks.class},(proxy,method,args)->{if("onActivityResumed".equals(method.getName()))visible.set((Activity)args[0]);if("hashCode".equals(method.getName()))return System.identityHashCode(proxy);if("equals".equals(method.getName()))return proxy==args[0];return null;});
+        application.registerActivityLifecycleCallbacks(observer);
+        boolean tv="true".equals(arguments.getString("tv","false"));
+        try{
+            Intent launch=getTargetContext().getPackageManager().getLaunchIntentForPackage(getTargetContext().getPackageName());startActivitySync(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            JSONObject home=sourceUiWait(visible,".home .listing-heading",30000);check(!home.optString("text").contains("默认片库"),"Home still displays the default source label");saveUiScreenshot(tv?"tv-home-clean":"phone-home-clean");if("true".equals(arguments.getString("returnOnly","false"))){sourceUiTap(visible,".continue-card");sourceUiWait(visible,".detail-page .episode-grid",30000);runLiveReturnCheck(visible,tv);return;}
+            if(tv){sourceUiTap(visible,".tv-search-entry");sourceUiWait(visible,".tv-keys",10000);sourceUiTap(visible,"[data-tv-id='key-J']");sourceUiTap(visible,"[data-tv-id='key-J']");sourceUiTap(visible,"[data-tv-id='key-C']");sourceUiWait(visible,".tv-suggestion",10000);sourceUiTap(visible,".tv-suggestion");}
+            else{sourceUiInput(visible,"drama".equals(arguments.getString("sample","variety"))?"嫁金钗":"现在就出发第四季");sourceUiTap(visible,".search-button");}
+            sourceUiWait(visible,".screen:not(.home):not(.detail-page) .drama-card",35000);sourceUiTap(visible,".screen:not(.home):not(.detail-page) .drama-card");
+            sourceUiWait(visible,".detail-page .section-heading .secondary",30000);
+            Thread.sleep(600);JSONObject details=sourceUiDom(visible.get(),".detail-page");
+            if(tv){String focus=details.optString("focusId");check(details.optBoolean("hasResume")?"tv-resume".equals(focus):focus.startsWith("episode-"),"TV detail initial focus is wrong: "+details);check("none".equals(details.optString("focusTransform")),"TV focus is scaled");note("TV_DETAIL_GEOMETRY "+details);check(details.optDouble("synopsisTop")<details.optDouble("episodeTop"),"TV synopsis is not above episodes: "+details);check(details.optDouble("favoriteWidth")<details.optDouble("pageWidth")*.4,"Favorite action is oversized");note("TV_DETAIL_REPORT "+details);saveUiScreenshot("tv-detail-default-focus");
+                boolean routes=sourceUiDom(visible.get(),"#tv-route-first").optInt("total")>0;
+                if(details.optBoolean("hasResume")){
+                    sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(250);
+                    check("tv-detail-source".equals(sourceUiDom(visible.get(),".detail-page").optString("focusId")),"Continue Down did not focus source switch");saveUiScreenshot("tv-continue-down-source");
+                    sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(200);
+                    if(routes){check("tv-route-first".equals(sourceUiDom(visible.get(),".detail-page").optString("focusId")),"Source Down missed route selection");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(200);}
+                    check(sourceUiDom(visible.get(),".detail-page").optString("focusId").startsWith("episode-"),"Source Down missed episode selection");
+                }
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);Thread.sleep(200);
+                if(routes){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);Thread.sleep(200);}
+                check("tv-detail-source".equals(sourceUiDom(visible.get(),".detail-page").optString("focusId")),"First episode Up did not reach source switch");
+                // Every cell in the first row returns to the same source action.
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(200);if(routes){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(200);}
+                for(int cell=0;cell<5;cell++){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_RIGHT);Thread.sleep(100);}
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);Thread.sleep(200);if(routes){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);Thread.sleep(200);}
+                check("tv-detail-source".equals(sourceUiDom(visible.get(),".detail-page").optString("focusId")),"Sixth episode Up differs from first episode");
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);Thread.sleep(200);
+                if(details.optBoolean("hasResume")){check("tv-resume".equals(sourceUiDom(visible.get(),".detail-page").optString("focusId")),"Source Up missed Continue");}else{sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(200);}
+                note("TV_REMOTE_LINKS Continue/Source/Routes/Episodes reciprocal direction checks passed");
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_UP);Thread.sleep(150);
+                JSONObject synopsis=sourceUiDom(visible.get(),".tv-synopsis");check("tv-synopsis".equals(synopsis.optString("focusId")),"Synopsis cannot receive remote focus: "+synopsis);
+                if(synopsis.optDouble("elementScrollHeight")>synopsis.optDouble("elementHeight")+1){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(150);JSONObject read=sourceUiDom(visible.get(),".tv-synopsis");note("TV_SYNOPSIS_SCROLL "+read);check(read.optDouble("elementScroll")>=Math.min(60,read.optDouble("elementScrollHeight")-read.optDouble("elementHeight"))&&"tv-synopsis".equals(read.optString("focusId")),"Remote did not scroll synopsis in place: "+read);}
+                saveUiScreenshot("tv-detail-synopsis-focus");}
+            sourceUiTap(visible,".detail-page .section-heading .secondary");
+            JSONObject picker=sourceUiWait(visible,".source-picker-sheet",10000);
+            sourceUiWait(visible,".picker-result:not(.picker-action)",60000);
+            long until=System.currentTimeMillis()+80000;while(System.currentTimeMillis()<until){picker=sourceUiDom(visible.get(),".source-picker-sheet");if(!picker.optString("text").contains("正在查找"))break;Thread.sleep(300);}
+            check(picker.getDouble("y")>=0&&picker.getDouble("sheetBottom")<=picker.getDouble("pageHeight")+1,"Picker escapes the viewport: "+picker);
+            check(picker.getDouble("listBottom")<=picker.getDouble("sheetBottom")-4&&picker.getDouble("listHeight")>100,"Picker list overflows or has no scroll space: "+picker);
+            check(!picker.optString("text").contains("NATURAL HIGH")&&!picker.optString("text").contains("搜索别名"),"Alternate names crowd the normal result list");
+            if(tv)check(picker.optBoolean("focusedInside"),"TV focus escaped the modal");
+            String group="";int bf=0,groupItems=0;JSONArray rows=picker.getJSONArray("rows");for(int index=0;index<rows.length();index++){JSONObject row=rows.getJSONObject(index);if(row.optBoolean("heading")){if(!group.isEmpty())check(groupItems>0,"Empty source group displayed: "+group);group=row.getString("text");groupItems=0;}else{groupItems++;if("BF".equals(group)){check(!row.getString("text").contains("更多"),"BF pagination must be hidden");bf++;}}}if(!group.isEmpty())check(groupItems>0,"Last group has no resource");check(bf<=20,"BF exceeded its one-page limit");
+            note("SOURCE_UI_REPORT BF raw rows="+bf+"; "+picker);saveUiScreenshot(tv?"tv-source-panel-fixed":"phone-source-panel-fixed");
+            if(tv){for(int index=0;index<10;index++){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(100);}}else sourceUiSwipe(visible);
+            JSONObject scrolled=sourceUiDom(visible.get(),".source-picker-sheet");check(scrolled.optDouble("scrollY")>10,"Result list did not scroll inside the modal: "+scrolled);if(tv){check(scrolled.optBoolean("focusedInside"),"TV scrolling moved focus outside the modal");check("none".equals(scrolled.optString("focusTransform")),"TV modal focus zoomed");}saveUiScreenshot(tv?"tv-source-panel-scrolled":"phone-source-panel-scrolled");
+            if("true".equals(arguments.getString("selectOther","false"))){
+                sourceUiTap(visible,"[data-tv-id^='source-picker-item:feed-a5adde963d87:']");long selectedUntil=System.currentTimeMillis()+35000;while(System.currentTimeMillis()<selectedUntil){JSONObject sheet=sourceUiDom(visible.get(),".source-picker-sheet");if(sheet.optString("text").contains("确认这是同一部影片")){note("LIVE_ASSOCIATION_CONFIRM "+sheet.optString("text"));sourceUiTap(visible,"[data-tv-id='source-picker-confirm']");}if(sourceUiDom(visible.get(),"[data-tv-id='source-picker-resume']").optInt("total")>0){sourceUiTap(visible,"[data-tv-id='source-picker-resume']");break;}if(sourceUiDom(visible.get(),"[data-tv-id^='source-picker-episode:']").optInt("total")>0){sourceUiTap(visible,"[data-tv-id^='source-picker-episode:']");break;}Thread.sleep(200);}
+            }else{sourceUiTap(visible,".picker-heading .quiet");check(sourceUiDom(visible.get(),".source-picker-sheet").optInt("total")==0,"Closing picker did not return to details");}
+            if("true".equals(arguments.getString("playback","false")))runLiveReturnCheck(visible,tv);
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);Thread.sleep(700);
+            sourceUiTap(visible,"[data-tv-id='expand-sources']");sourceUiWait(visible,".other-source .drama-card",60000);
+            until=System.currentTimeMillis()+80000;JSONObject expanded=new JSONObject();while(System.currentTimeMillis()<until){expanded=sourceUiDom(visible.get(),".screen:not(.detail-page):not(.home)");if(!expanded.optString("text").contains("正在查找其他片源"))break;Thread.sleep(300);}
+            JSONArray groups=expanded.getJSONArray("groups");check(groups.length()>0,"No other source resources loaded");for(int index=0;index<groups.length();index++){JSONObject result=groups.getJSONObject(index);check(result.optInt("count")>0,"Empty cross-source group shown: "+result);check(!result.optBoolean("more"),"BF more action displayed");}
+            if(tv){for(int index=0;index<8;index++){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(120);}JSONObject focused=sourceUiDom(visible.get(),".screen:not(.detail-page):not(.home)");check("none".equals(focused.optString("focusTransform")),"Cross-source result focus zoomed");}
+            note("OTHER_SOURCE_REPORT "+groups);saveUiScreenshot(tv?"tv-other-sources":"phone-other-sources");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            if(tv){
+                sourceUiWait(visible,".home .tv-nav",10000);sourceUiTap(visible,".home .tv-nav > :last-child");
+                JSONObject settings=sourceUiWait(visible,".screen .current-source",10000);settings=sourceUiDom(visible.get(),".screen");String copy=settings.optString("text");
+                check(copy.contains("已收录")&&(copy.contains("更新片名")||copy.contains("更新中")),"Title index settings are missing");check(!copy.contains("冷启动")&&!copy.contains("最近更新：")&&!copy.contains("首次同步"),"Title settings still expose scheduling explanations");
+                JSONObject saved=null;for(int slot=0;slot<2;slot++){Object raw=readTestStorage("freetv:v3:hot-titles:"+slot);if(raw instanceof String)raw=new JSONObject((String)raw);if(raw instanceof JSONObject){JSONObject candidate=new JSONObject(((JSONObject)raw).getString("body"));if(saved==null||candidate.optInt("generation")>saved.optInt("generation"))saved=candidate;}}
+                check(saved!=null&&saved.optInt("version")==2,"Incremental title snapshot was not migrated");check(saved.optLong("oldestAt")>0&&saved.optLong("newestAt")>=saved.optLong("oldestAt"),"Title time watermarks were not saved");
+                int legacy=0;JSONArray names=saved.getJSONArray("rows");for(int index=0;index<names.length();index++)if(!names.getJSONObject(index).getString("id").startsWith("xigua:"))legacy++;
+                note("TITLE_DEVICE_SNAPSHOT "+new JSONObject().put("version",saved.getInt("version")).put("rows",names.length()).put("legacyTitles",legacy).put("oldestAt",saved.getLong("oldestAt")).put("newestAt",saved.getLong("newestAt")).put("archivePage",saved.getInt("archivePage")));
+                for(int index=0;index<10;index++){if(sourceUiDom(visible.get(),".section-heading .card .secondary.full:focus").optInt("total")>0)break;sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(300);}
+                check(sourceUiDom(visible.get(),".section-heading .card .secondary.full:focus").optInt("total")>0,"Remote could not reach the title update action");
+                saveUiScreenshot("tv-title-settings-clean");note("TITLE_SETTINGS_CHECK Count and update action without scheduling explanations");
+                getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            }
+            note("SOURCE_UI_CHECK Initial focus, compact synopsis, raw single-page BF, populated groups, no zoom, modal bounds, scroll and cancellation passed");
+        }finally{application.unregisterActivityLifecycleCallbacks(observer);}
+    }
+    private void runLiveReturnCheck(java.util.concurrent.atomic.AtomicReference<Activity> visible,boolean tv) throws Exception {
+        if(!"true".equals(arguments.getString("selectOther","false"))){Activity host=visible.get();JSONObject details=sourceUiDom(host,".detail-page");sourceUiTap(visible,details.optBoolean("hasResume")?"#tv-resume":".episode-grid .episode");}
+        long until=System.currentTimeMillis()+40000;Activity player=null;while(System.currentTimeMillis()<until){Activity current=visible.get();if(current!=null&&current.getClass().getName().endsWith("FreeTVPlayerActivity")){player=current;break;}Thread.sleep(100);}check(player!=null,"Live playback never opened native player");Object playingSlot=field(player,"active");if(playingSlot!=null)note("LIVE_SOURCE "+((JSONObject)field(playingSlot,"request")).getJSONObject("source").optString("id"));
+        boolean first=false;until=System.currentTimeMillis()+35000;while(System.currentTimeMillis()<until){Object slot=field(player,"active");if(slot!=null&&Boolean.TRUE.equals(field(field(slot,"stats"),"firstFrame"))){first=true;break;}Thread.sleep(150);}if(!first){Object slot=field(player,"active");if(slot!=null){Object stats=field(slot,"stats");note("LIVE_RESOURCE_FAILURE state="+field(stats,"state")+" error="+field(stats,"error"));}}check(first,"Live resource did not decode first frame");Thread.sleep(500);if(!"true".equals(arguments.getString("fastReturn","false")))saveUiScreenshot(tv?"tv-live-playing-clean":"phone-live-playing-clean");
+        // Do not evaluate JavaScript in the stopped host WebView during native playback.
+        android.os.ParcelFileDescriptor returnVideo=null;String returnVideoPath="/sdcard/Download/FreeTV/freetv-return-"+System.currentTimeMillis()+".mp4";
+        if("true".equals(arguments.getString("recordReturn","false"))){returnVideo=getUiAutomation().executeShellCommand("screenrecord --time-limit 6 --bit-rate 2000000 "+returnVideoPath);Thread.sleep(500);}
+        final Activity returningPlayer=player;Thread watch=new Thread(()->{try{Thread.sleep(3000);if(returningPlayer.isDestroyed())return;for(java.util.Map.Entry<Thread,StackTraceElement[]> row:Thread.getAllStackTraces().entrySet())if("main".equals(row.getKey().getName())){StringBuilder stack=new StringBuilder("RETURN_MAIN_STACK");for(StackTraceElement line:row.getValue())stack.append("\n").append(line);note(stack.toString());}}catch(Exception ignored){}});watch.setDaemon(true);if("true".equals(arguments.getString("debugReturn","false")))watch.start();
+        if(tv){android.view.View bar=(android.view.View)field(player,"tvControls");if(bar!=null&&bar.getVisibility()==android.view.View.VISIBLE){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);Thread.sleep(150);check(!player.isFinishing(),"First TV back should only hide controls");note("TV_RETURN_CONTROLS_HIDDEN");}}
+        long returnAt=android.os.SystemClock.elapsedRealtime();sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);sourceUiWait(visible,".detail-page .episode-grid",10000);note("RETURN_ROUTING_MS "+(android.os.SystemClock.elapsedRealtime()-returnAt));Thread.sleep(300);saveUiScreenshot(tv?"tv-live-return-details":"phone-live-return-details");check(!visible.get().getClass().getName().endsWith("FreeTVPlayerActivity"),"Back left native player open");if(returnVideo!=null){Thread.sleep(6500);returnVideo.close();note("RETURN_VIDEO "+returnVideoPath);}note("LIVE_RETURN_CHECK Native first frame; back returns to details");
+    }
     private void runCategoryChecks() throws Exception {
         Intent launch=getTargetContext().getPackageManager().getLaunchIntentForPackage("com.fxl.freetv.demo");startActivitySync(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         String home=waitScreen("近期新作",25000);String[] labels={"全部","电影","国产剧","海外剧","国产综艺","海外综艺","国漫","海外动漫"};JSONArray bounds=new JSONArray();int firstTop=-1,secondTop=-1;
@@ -336,6 +440,7 @@ public class PlayerChecks extends Instrumentation {
         if("posters".equals(arguments.getString("mode"))){runPosterChecks();return;}
         if("categories".equals(arguments.getString("mode"))){runCategoryChecks();return;}
         if("ui".equals(arguments.getString("mode"))){runUiChecks();return;}
+        if("sourceUi".equals(arguments.getString("mode"))){runSourceUiChecks();return;}
         base = arguments.getString("base", "http://127.0.0.1:8754");
         run = Long.toString(System.currentTimeMillis());
         ClassLoader loader = getTargetContext().getClassLoader();
@@ -366,6 +471,7 @@ public class PlayerChecks extends Instrumentation {
         try {
             if("reference".equals(arguments.getString("mode"))){runReference(activity);return;}
             JSONObject event = playing("original",20000);
+            if("rebufferBridge".equals(arguments.getString("mode"))){runRebufferBridgeCheck(activity);return;}
             if(!"true".equals(arguments.getString("tv","false"))){check(field(activity,"tvControls")==null,"TV controls enabled in phone mode");check(field(activity,"controls")!=null,"Phone controls disappeared");}
             if("completion".equals(arguments.getString("mode"))){
                 long until=System.currentTimeMillis()+12000;while(System.currentTimeMillis()<until&&!"ended".equals(latest.optString("state")))next(until);
@@ -440,47 +546,131 @@ public class PlayerChecks extends Instrumentation {
                 if (latest != null && latest.getJSONObject("metrics").optDouble("effectiveSeconds") >= 3 && System.currentTimeMillis()-latest.optLong("at") < 500) { event=latest; break; }
             }
             check(event.getJSONObject("metrics").optDouble("effectiveSeconds") >= 3,"Original never reached steady decoded playback");
-            long began = System.currentTimeMillis();
-            String backup = arguments.getString("backup","backup");
-            String probe = send("probe",new JSONObject().put("request",request("backup",backup,event.getDouble("position"))).put("deadline",began+VERIFY_MS).put("excludeUrl",url("healthy")));
-            JSONObject tested = response(probe,began+VERIFY_MS+1000).getJSONObject("value");
-            check("ready".equals(tested.optString("status")),"Healthy backup was not ready: "+tested);
-            check(latest != null && "original".equals(latest.optString("sessionId")) && latest.optDouble("position") > event.getDouble("position"),"Backup probe interrupted original playback");
-            check(tested.getJSONObject("metrics").getDouble("bufferedSeconds") >= 3,"Backup buffer is too short");
-            long elapsed = System.currentTimeMillis()-began;
-            note("Ready candidate: " + tested + "; elapsed=" + elapsed);
-            long commitDeadline = Math.min(began+VERIFY_MS+COMMIT_MS,System.currentTimeMillis()+COMMIT_MS);
-            String commit = send("commit",new JSONObject().put("token",tested.getString("token")).put("position",latest.getDouble("position")).put("deadline",commitDeadline));
-            check(response(commit,commitDeadline+500).optBoolean("value"),"Prepared instance commit failed; candidate="+candidateState(activity));
-            playing("backup",5000); note("Backup prepared in "+elapsed+" ms; original kept playing; prepared instance took over");
-            String third=send("probe",new JSONObject().put("request",request("third","healthy",0)).put("deadline",System.currentTimeMillis()+VERIFY_MS).put("excludeUrl",""));
-            check(!"ready".equals(response(third,System.currentTimeMillis()+2000).getJSONObject("value").optString("status")),"Rollback retention must not allocate a third decoding instance");
-            String rollback = send("rollback",new JSONObject());
-            check(response(rollback,System.currentTimeMillis()+3000).optBoolean("value"),"Rollback failed");
-            playing("original",5000); note("Rollback restored the original session");
-            began = System.currentTimeMillis();
-            probe = send("probe",new JSONObject().put("request",request("slow","slow",0)).put("deadline",began+VERIFY_MS).put("excludeUrl",""));
-            tested = response(probe,began+VERIFY_MS+1000).getJSONObject("value");
-            check(!"ready".equals(tested.optString("status")),"Low-speed fixture must not qualify");
-            check(System.currentTimeMillis()-began < VERIFY_MS+1000,"Shared probe deadline was exceeded");
-            check("original".equals(latest.optString("sessionId")),"Slow probe stole playback");
-            note("Low-speed candidate rejected without replacing the original session");
-            began = System.currentTimeMillis();
-            probe = send("probe",new JSONObject().put("request",request("broken","broken",0)).put("deadline",began+VERIFY_MS).put("excludeUrl",""));
-            tested = response(probe,began+VERIFY_MS+1000).getJSONObject("value");
-            check(!"ready".equals(tested.optString("status")),"A valid manifest with missing media chunks must not qualify");
-            check("original".equals(latest.optString("sessionId")),"A broken candidate replaced the original session");
-            note("Missing HLS chunks rejected despite a successful manifest response");
-            began = System.currentTimeMillis();
-            probe = send("probe",new JSONObject().put("request",request("cancelled","backup",0)).put("deadline",began+VERIFY_MS).put("excludeUrl",""));
-            android.os.SystemClock.sleep(200);
-            String cancelled = send("cancelProbe",new JSONObject());
-            tested = response(probe,began+VERIFY_MS+1000).getJSONObject("value");
-            response(cancelled,System.currentTimeMillis()+3000);
-            check(!"ready".equals(tested.optString("status")),"A cancelled probe must not return a late ready result");
-            check("original".equals(latest.optString("sessionId")),"Cancellation changed the active session");
-            note("Cancelled validation retained the original session");
+            runManualSourceChecks(activity);
+            runUnrenderedProgressCheck(activity);
         } finally { runOnMainSync(activity::finish); }
+    }
+
+    private void runManualSourceChecks(Activity activity) throws Exception {
+        final boolean isTv="true".equals(arguments.getString("tv","false"));
+        if(!isTv){
+            saveUiScreenshot("phone-playing-clean");
+            android.view.View controls=(android.view.View)field(activity,"controls");check(controls.getVisibility()==android.view.View.GONE,"Phone toolbar must not cover playing video");
+            Object video=field(field(activity,"active"),"view");runOnMainSync(()->{try{video.getClass().getMethod("toggleTV").invoke(video);}catch(Exception error){throw new RuntimeException(error);}});
+            long pausedUntil=System.currentTimeMillis()+4000;while(System.currentTimeMillis()<pausedUntil){next(pausedUntil);if(latest!=null&&"paused".equals(latest.optString("state")))break;}
+            check("paused".equals(latest.optString("state")),"Phone playback did not pause before source selection");
+        }
+        if("true".equals(arguments.getString("tv","false"))){sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_MENU);Thread.sleep(250);}
+        android.view.accessibility.AccessibilityNodeInfo switchButton=null;long buttonUntil=System.currentTimeMillis()+4000;
+        while(System.currentTimeMillis()<buttonUntil){switchButton=textNode(getUiAutomation().getRootInActiveWindow(),"换源",false);if(switchButton!=null)break;Thread.sleep(100);}
+        saveUiScreenshot(arguments.getString("tv","false").equals("true")?"tv-playing-controls":"phone-playing-controls");
+        check(switchButton!=null,"Playing screen has no visible source switch button");
+        android.graphics.Rect switchBounds=new android.graphics.Rect();switchButton.getBoundsInScreen(switchBounds);
+        if(!"true".equals(arguments.getString("tv","false"))){
+            check(switchBounds.height()>=activity.getResources().getDisplayMetrics().density*47,"Phone source switch touch target is shorter than 48dp: "+switchBounds);
+            android.widget.LinearLayout bar=(android.widget.LinearLayout)field(activity,"controls");android.widget.HorizontalScrollView scroll=(android.widget.HorizontalScrollView)bar.getChildAt(2);android.widget.Button source=(android.widget.Button)((android.widget.LinearLayout)scroll.getChildAt(0)).getChildAt(0);
+            check(!source.isFocusable(),"Phone toolbar retains remote focus");check(source.getBackground().getCurrent() instanceof android.graphics.drawable.ColorDrawable,"Phone toolbar background is unexpected");
+            check(android.graphics.Color.alpha(((android.graphics.drawable.ColorDrawable)source.getBackground().getCurrent()).getColor())==0,"Paused source action is permanently highlighted");
+            note("PHONE_TOUCH_TOOLBAR No persistent highlight or focus; 48dp targets retained");
+        }
+        clickText("换源");
+        long until=System.currentTimeMillis()+4000;boolean requested=false;
+        while(System.currentTimeMillis()<until){JSONObject message=next(until);if(message!=null&&"event".equals(message.optString("type"))&&"sourcePicker".equals(message.getJSONObject("value").optString("action"))){requested=true;break;}}
+        check(requested,"Source picker control emitted no request");
+        JSONObject model=new JSONObject().put("sessionId","original").put("id","native-picker-1").put("visible",true).put("title","为测试影片换源").put("query","测试影片").put("hint","原观看位置：第2集 00:20").put("stage","search")
+            .put("rows",new JSONArray().put(new JSONObject().put("id","heading:modu").put("label","魔都").put("heading",true).put("disabled",true)).put(new JSONObject().put("id","candidate:modu").put("label","测试影片 · 2026").put("detail","第2集 · 魔都资源")));
+        for(int index=0;index<5;index++)model.getJSONArray("rows").put(new JSONObject().put("id","heading:extra-"+index).put("label",new String[]{"光速(GS)","期颐","无损云","百度","金鹰"}[index]).put("heading",true).put("disabled",true)).put(new JSONObject().put("id","candidate:extra-"+index).put("label","现在就出发第四季").put("detail","2026 · 大陆综艺 · 更新至20261107期 · 沈腾、白敬亭、王安宇"));
+        check(response(send("sourcePicker",model),System.currentTimeMillis()+3000).optBoolean("value"),"Native picker did not open");
+        Thread.sleep(600);check(field(activity,"sourcePicker")!=null,"Native picker dialog is missing");
+        check(screenText(getUiAutomation().getRootInActiveWindow()).contains(isTv?"为测试影片换源":"换源"),"Native dialog heading is absent");saveUiScreenshot(arguments.getString("tv","false").equals("true")?"tv-source-picker":"phone-source-picker");
+        if(arguments.getString("tv","false").equals("true")) {
+            Object shell=field(activity,"sourcePicker");android.widget.Button closeButton=(android.widget.Button)field(shell,"back"),searchButton=(android.widget.Button)field(shell,"search");
+            check(closeButton.getBackground() instanceof android.graphics.drawable.StateListDrawable&&searchButton.getBackground() instanceof android.graphics.drawable.StateListDrawable,"TV picker uses unstyled platform buttons");check(closeButton.getScaleX()==1f&&searchButton.getScaleX()==1f,"Native picker header buttons are zoomed");check(Math.abs(closeButton.getTextSize()-searchButton.getTextSize())<.1,"Native picker header text sizes differ");
+            final boolean[] focused={false};for(int step=0;step<6;step++){runOnMainSync(()->{try{android.app.Dialog dialog=(android.app.Dialog)field(shell,"dialog");android.view.View current=dialog.getCurrentFocus();focused[0]=current!=null&&"candidate:modu".equals(current.getTag());}catch(Exception error){throw new RuntimeException(error);}});if(focused[0])break;sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN);Thread.sleep(150);}
+            check(focused[0],"Remote could not focus the native candidate");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+        } else {
+            Object shell=field(activity,"sourcePicker");android.widget.ScrollView list=(android.widget.ScrollView)field(shell,"scroll");android.widget.Button closeButton=(android.widget.Button)field(shell,"back"),searchButton=(android.widget.Button)field(shell,"search");android.widget.LinearLayout rows=(android.widget.LinearLayout)field(shell,"list");android.widget.Button candidate=(android.widget.Button)rows.getChildAt(1);
+            float density=activity.getResources().getDisplayMetrics().density,scaled=activity.getResources().getDisplayMetrics().scaledDensity;
+            check(candidate.getTextSize()/scaled<=14,"Phone candidate text still uses TV sizing");check(candidate.getHeight()>=47*density,"Phone candidate lost its touch target");
+            check(list.getHeight()>activity.getResources().getDisplayMetrics().heightPixels*.62,"Phone source results have insufficient screen space");
+            check(!candidate.isFocusable()&&!closeButton.isFocusable()&&!searchButton.isFocusable(),"Phone touch buttons retain keyboard selection");
+            note("PHONE_COMPACT_PICKER "+new JSONObject().put("listHeight",list.getHeight()).put("screenHeight",activity.getResources().getDisplayMetrics().heightPixels).put("fontSp",candidate.getTextSize()/scaled).put("touchHeightDp",candidate.getHeight()/density));
+            inputText("修改后的片名");clickText("搜索");boolean searched=false;long searchUntil=System.currentTimeMillis()+3000;
+            while(System.currentTimeMillis()<searchUntil){JSONObject message=next(searchUntil);if(message!=null&&"event".equals(message.optString("type"))){JSONObject event=message.getJSONObject("value").optJSONObject("picker");if(event!=null&&"search".equals(event.optString("kind"))&&"修改后的片名".equals(event.optString("query"))){searched=true;break;}}}
+            check(searched,"Compact phone search did not submit the edited title");note("PHONE_PICKER_SEARCH Edited title submitted from compact toolbar");
+            clickText("测试影片 · 2026\n第2集 · 魔都资源");
+        }until=System.currentTimeMillis()+3000;boolean picked=false;
+        while(System.currentTimeMillis()<until){JSONObject message=next(until);if(message!=null&&"event".equals(message.optString("type"))){JSONObject value=message.getJSONObject("value"),action=value.optJSONObject("picker");if(action!=null&&"candidate:modu".equals(action.optString("rowId"))){picked=true;break;}}}
+        check(picked,"Candidate selection did not return the resource ID");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);Thread.sleep(100);check(field(activity,"sourcePicker")!=null,"Back bypassed the shared picker controller and exited playback");
+        check(response(send("sourcePicker",new JSONObject().put("sessionId","original").put("id","native-picker-1").put("visible",false)),System.currentTimeMillis()+3000).optBoolean("value"),"Closing native picker failed");
+        check(field(activity,"sourcePicker")==null,"Cancelled picker remained visible");
+        if(isTv)playing("original",4000);else{
+            until=System.currentTimeMillis()+2500;while(System.currentTimeMillis()<until){next(until);if(latest!=null&&"paused".equals(latest.optString("state")))break;}
+            check("paused".equals(latest.optString("state")),"Cancelling the phone picker unexpectedly resumed paused playback");
+            Object video=field(field(activity,"active"),"view");runOnMainSync(()->{try{video.getClass().getMethod("toggleTV").invoke(video);}catch(Exception error){throw new RuntimeException(error);}});playing("original",4000);
+            check(((android.view.View)field(activity,"controls")).getVisibility()==android.view.View.GONE,"Phone toolbar remained visible after resuming");
+        }
+        check(!response(send("sourcePicker",model.put("sessionId","old-session")),System.currentTimeMillis()+2000).optBoolean("value"),"A stale playback session opened a picker");
+        response(send("pause",new JSONObject()),System.currentTimeMillis()+3000);
+        model.put("sessionId","original").put("id","native-picker-paused");
+        response(send("sourcePicker",model),System.currentTimeMillis()+3000);Thread.sleep(150);
+        response(send("sourcePicker",new JSONObject().put("sessionId","original").put("id","native-picker-paused").put("visible",false)),System.currentTimeMillis()+3000);
+        until=System.currentTimeMillis()+2000;while(System.currentTimeMillis()<until){next(until);if(latest!=null&&"paused".equals(latest.optString("state")))break;}
+        check("paused".equals(latest.optString("state")),"Cancelling a picker unexpectedly resumed an already paused video");
+        JSONObject selected=request("manual-selected","backup",20).put("canReturn",true).put("rememberSource",true);
+        check(response(send("open",selected),System.currentTimeMillis()+3000).optBoolean("value"),"Manual switch failed to open selected resource");
+        JSONObject resumed=playing("manual-selected",15000);check(resumed.optDouble("position")>=19&&resumed.optDouble("position")<28,"Manual source switch lost the requested position: "+resumed);
+        check(resumed.getJSONObject("metrics").optBoolean("firstFrame"),"Manual source switch emitted no decoded first frame");
+        note("MANUAL_SOURCE_CHECK Picker renders, returns candidate ID, cancels without changing source, rejects stale sessions, and opens the selected resource at the saved position");
+    }
+
+    private void runUnrenderedProgressCheck(Activity activity) throws Exception {
+        response(send("pause",new JSONObject()),System.currentTimeMillis()+4000);Thread.sleep(150);
+        Method pending=bridge.getClass().getMethod("pendingProgress");String before=(String)pending.invoke(bridge);check(!before.isEmpty(),"Working playback has no saved progress");
+        response(send("open",request("unrendered-resume","broken",17)),System.currentTimeMillis()+5000);Thread.sleep(500);
+        check(!Boolean.TRUE.equals(field(field(field(activity,"active"),"stats"),"firstFrame")),"Broken fixture unexpectedly rendered");
+        response(send("pause",new JSONObject()),System.currentTimeMillis()+4000);Thread.sleep(350);
+        String after=(String)pending.invoke(bridge);check(before.equals(after),"Unrendered loading/pause overwrote existing native progress");
+        note("UNRENDERED_PROGRESS_CHECK Broken resume retained the previous verified progress");
+    }
+    private void restoreTestProgress() throws Exception {
+        Object stored=readTestStorage("freetv:v3:library");if(stored instanceof String)stored=new JSONObject((String)stored);check(stored instanceof JSONObject,"No library snapshot");
+        JSONArray rows=((JSONObject)stored).getJSONArray("progress");JSONObject candidate=null;int count=0;
+        for(int index=0;index<rows.length();index++){JSONObject row=rows.getJSONObject(index),item=row.optJSONObject("item");if(item!=null&&"xigua".equals(row.optString("sourceId"))&&"现在就出发第四季".equals(item.optString("title").replace(" ",""))&&"20261101下".equals(row.optString("episodeLabel"))&&row.optDouble("position")<2&&row.optLong("updatedAt")>=1794110800000L){candidate=row;count++;}}
+        if(count==0){note("RECOVERY No zeroed test-affected record; no changes");return;}check(count==1,"Ambiguous recovery; no data changed");
+        android.content.SharedPreferences prefs=getTargetContext().getSharedPreferences("freetv-player-v3",android.content.Context.MODE_PRIVATE);check(prefs.getString("pending","").isEmpty(),"Unconsumed pending progress; no data changed");
+        JSONObject recovered=new JSONObject(candidate.toString()).put("position",106).put("duration",candidate.optDouble("duration")>106?candidate.optDouble("duration"):5438).put("ended",false).put("updatedAt",System.currentTimeMillis());
+        String name="freetv-progress-recovery-"+System.currentTimeMillis()+".json";android.content.ContentValues meta=new android.content.ContentValues();meta.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name);meta.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/json");meta.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Download/FreeTV");android.net.Uri uri=getTargetContext().getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,meta);
+        try(java.io.OutputStream out=getTargetContext().getContentResolver().openOutputStream(uri)){out.write(new JSONObject().put("before",candidate).put("after",recovered).put("basis","Pre-test source-panel snapshot: 20261101下 1:46").toString(2).getBytes("UTF-8"));}
+        check(prefs.edit().putString("pending",recovered.toString()).commit(),"Recovery pending write failed");note("RECOVERY_BACKUP /sdcard/Download/FreeTV/"+name);note("RECOVERY Restored only verified test-affected xigua episode 20261101下 to 1:46 through the normal pending-progress import");
+    }
+    private void runRebufferBridgeCheck(Activity activity) throws Exception {
+        Object slot=field(activity,"active");
+        Object video=field(slot,"view"), stats=field(slot,"stats");
+        Method onInfo=video.getClass().getMethod("onInfo",int.class,int.class);
+        runOnMainSync(()->{
+            try{onInfo.invoke(video,android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START,0);}
+            catch(Exception error){throw new RuntimeException(error);}
+        });
+        check(((Number)video.getClass().getMethod("getCurrentState").invoke(video)).intValue()==3,"GSY did not show its rebuffering state");
+        long deadline=System.currentTimeMillis()+3000;
+        boolean forwarded=false;
+        while(System.currentTimeMillis()<deadline){
+            next(deadline);
+            if(latest!=null&&"original".equals(latest.optString("sessionId"))&&"buffering".equals(latest.optString("state"))&&
+                latest.getJSONObject("metrics").optBoolean("stallEligible")){
+                forwarded=true;
+                break;
+            }
+        }
+        check(forwarded&&"playing".equals(field(stats,"state")),"GSY rebuffering was not forwarded independently of the engine: "+latest);
+        runOnMainSync(()->{
+            try{onInfo.invoke(video,android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END,0);}
+            catch(Exception error){throw new RuntimeException(error);}
+        });
+        playing("original",3000);
+        note("NATIVE_REBUFFER_BRIDGE GSY buffering state reached the app even while the engine still reported playing");
     }
 
     private void runReference(Activity activity)throws Exception{

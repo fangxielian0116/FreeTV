@@ -2,10 +2,17 @@ import { parseDocument, DomUtils } from 'htmlparser2'
 import { isPublicMediaUrl, kindOf, type CatalogItem, type Category, type DramaDetail, type PlayRoute } from './catalog'
 export const plainText = (value: unknown) => DomUtils.textContent(parseDocument(String(value ?? ''))).replace(/\s+/g, ' ').trim()
 const splitNames = (value: unknown) => plainText(value).split(/[,，/、|]/).map(x => x.trim()).filter(Boolean)
+export function parseCatalogJson(text: string): any {
+  // Preserve large provider IDs before JSON.parse rounds their integer tokens.
+  // Entire quoted strings are matched first so synopsis text remains untouched.
+  const lossless = text.replace(/"(?:\\[\s\S]|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g, token =>
+    /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? JSON.stringify(token) : token)
+  return JSON.parse(lossless)
+}
 export function parsePayload(input: string | object): { list: Record<string, any>[]; class?: Record<string, any>[]; page?: number; pagecount?: number; total?: number; code?: number; msg?: string } {
   if (typeof input !== 'string') return input as ReturnType<typeof parsePayload>
   const text = input.replace(/^\uFEFF/, '').trim()
-  if (!text.startsWith('<')) return JSON.parse(text)
+  if (!text.startsWith('<')) return parseCatalogJson(text)
   const dom = parseDocument(text, { xmlMode: true, decodeEntities: true })
   const nodes = (name: string) => DomUtils.findAll(el => el.name === name, dom.children)
   const field = (node: any, name: string) => DomUtils.textContent(DomUtils.findOne(el => el.name === name, node.children) || { children: [] } as any).trim()

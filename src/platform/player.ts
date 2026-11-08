@@ -1,9 +1,10 @@
 import type { DramaDetail, Episode, SourceDefinition } from '@/domain/catalog'
-import type { PlaybackEvent, ProbeResult, WatchProgress } from '@/domain/playback'
+import type {PickerModel} from '@/services/source-picker'
+import type { PlaybackEvent, WatchProgress } from '@/domain/playback'
 // #ifdef APP-PLUS
 import { connectPlayer, playerCommand, pendingProgress, nativeVersion } from '@/uni_modules/freetv-player'
 // #endif
-export interface PlayRequest { sessionId: string; source: SourceDefinition; detail: DramaDetail; episode: Episode; position: number; progress: WatchProgress; paused?: boolean; uiMode?: 'tv' }
+export interface PlayRequest { sessionId: string; source: SourceDefinition; detail: DramaDetail; episode: Episode; position: number; progress: WatchProgress; paused?: boolean; uiMode?: 'tv'; canReturn?:boolean; rememberSource?:boolean }
 type Listener = (event: PlaybackEvent) => void
 const listeners = new Set<Listener>(), pending = new Map<string, { resolve(value: any): void; reject(error: Error): void }>()
 let connected = false, counter = 0
@@ -34,13 +35,8 @@ function rpc<T>(command: string, data: unknown, timeout = 7000, signal?: AbortSi
   connect(); const id = `rpc-${Date.now()}-${++counter}`
   return new Promise<T>((resolve, reject) => {
     const clean = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); pending.delete(id) }
-    const cancel = () => {
-      // #ifdef APP-PLUS
-      playerCommand(JSON.stringify({ command: 'cancelProbe', id: '', data: {} }))
-      // #endif
-    }
-    const abort = () => { clean(); cancel(); reject(new Error('请求已取消')) }
-    const timer = setTimeout(() => { clean(); if (command === 'probe') cancel(); reject(new Error('播放器请求超时')) }, Math.max(1, timeout))
+    const abort = () => { clean(); reject(new Error('请求已取消')) }
+    const timer = setTimeout(() => { clean(); reject(new Error('播放器请求超时')) }, Math.max(1, timeout))
     pending.set(id, { resolve(value) { clean(); resolve(value) }, reject(error) { clean(); reject(error) } })
     signal?.addEventListener('abort', abort, { once: true })
     // #ifdef APP-PLUS
@@ -51,12 +47,10 @@ function rpc<T>(command: string, data: unknown, timeout = 7000, signal?: AbortSi
 export const player = {
   listen(listener: Listener) { connect(); listeners.add(listener); return () => listeners.delete(listener) },
   open(request: PlayRequest) { return rpc<boolean>('open', request) },
-  probe(request: PlayRequest, deadline: number, excludeUrl: string, signal?: AbortSignal, minNetworkMultiple = 2) { return rpc<ProbeResult>('probe', { request, deadline, excludeUrl, minNetworkMultiple }, deadline - Date.now(), signal) },
-  commit(token: string, position: number, deadline: number) { return rpc<boolean>('commit', { token, position, deadline }, Math.min(5500, Math.max(1, deadline - Date.now()))) },
-  rollback() { return rpc<boolean>('rollback', {}) },
-  cancelProbe() { if (hasNativePlayer()) void rpc('cancelProbe', {}).catch(() => {}) },
+  renderPicker(sessionId:string,model:PickerModel) { return rpc<boolean>('sourcePicker',{sessionId,...model,visible:true}) },
+  closePicker(sessionId:string,pickerId:string) { return rpc<boolean>('sourcePicker',{sessionId,id:pickerId,visible:false}) },
   pause() { if (hasNativePlayer()) void rpc('pause', {}).catch(() => {}) },
-  close() { if (hasNativePlayer()) void rpc('close', {}).catch(() => {}) },
+  close():Promise<void> { return hasNativePlayer()?rpc('close', {}).then(()=>{}).catch(()=>{}):Promise.resolve() },
   acknowledgeProgress(progress: WatchProgress) { if (hasNativePlayer()) void rpc('ackProgress', { sourceId: progress.sourceId, vodId: progress.vodId, updatedAt: progress.updatedAt }).catch(() => {}) },
   clearPending() { if (hasNativePlayer()) void rpc('clearPending', {}).catch(() => {}) },
   readPending(): WatchProgress | undefined {

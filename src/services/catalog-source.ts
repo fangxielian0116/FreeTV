@@ -1,10 +1,11 @@
 import { kindOf, type CatalogItem, type CatalogPage, type Category, type DramaDetail, type SourceAdapter, type SourceDefinition } from '@/domain/catalog'
-import { parseCategories, parseDetail, parseItem, parsePayload } from '@/domain/maccms'
+import { parseCategories, parseDetail, parseItem, parsePayload, parseCatalogJson } from '@/domain/maccms'
 import { normalizeApi } from '@/domain/sources'
 import { requestText, RequestError } from './http'
 import { parseHttpUrl, withQuery } from '@/domain/http-url'
 import { HOME_CATEGORIES, homeClassifier, type HomeKind } from '@/domain/home'
 import { chinaYear } from '@/domain/date-time'
+import { matchesSearchTitle } from '@/domain/matching'
 
 interface CategoryBranch { id: string; items: CatalogItem[]; next: number | null; total: number }
 interface CategoryListing { branches: CategoryBranch[]; pages: CatalogPage[]; seen: Set<string>; at: number }
@@ -114,17 +115,20 @@ export class MacCMSSource implements SourceAdapter {
     return result
   }
   async search(keyword: string, options: { page?: number; signal?: AbortSignal } = {}) {
-    try { return await this.page({ ac: 'detail', wd: keyword, pg: options.page || 1 }, options.signal) }
+    // BF's public search is broad. Keep its first response as requested, without
+    // pretending to repair the API or offering dozens of recommendation pages.
+    const relevant=(page:CatalogPage)=>this.source.id==='bf'?{...page,items:page.items.slice(0,20),next:null,total:Math.min(page.items.length,20)}:{...page,items:page.items.filter(item=>matchesSearchTitle(item,keyword))}
+    try { return relevant(await this.page({ ac: 'detail', wd: keyword, pg: options.page || 1 }, options.signal)) }
     catch (error) {
       if (options.signal?.aborted || error instanceof RequestError && ['http', 'timeout', 'abort'].includes(error.code)) throw error
       // Some MacCMS sites publish a public suggest endpoint instead of keyword search.
       const url = withQuery(parseHttpUrl(this.source.api).origin + '/index.php/ajax/suggest', { mid: 1, wd: keyword })
       const response = await this.transport(url, { signal: options.signal }); if (response.status !== 200) throw error
-      let rows: any[]; try { rows = JSON.parse(response.text).list } catch { throw error }
+      let rows: any[]; try { rows = parseCatalogJson(response.text).list } catch { throw error }
       if (!Array.isArray(rows) || !rows.length) return { items: [], page: 1, next: null, total: 0 }
       const ids = rows.slice(0, 20).map(row => String(row.id || '')).filter(id => /^[\w-]+$/.test(id))
       if (!ids.length) throw error
-      return this.page({ ac: 'detail', ids: ids.join(',') }, options.signal)
+      return relevant(await this.page({ ac: 'detail', ids: ids.join(',') }, options.signal))
     }
   }
   private async page(params: Record<string, string | number>, signal?: AbortSignal): Promise<CatalogPage> {

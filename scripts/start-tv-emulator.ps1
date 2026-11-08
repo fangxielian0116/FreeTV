@@ -1,4 +1,4 @@
-param([switch]$Headless,[ValidateSet('host','swiftshader','auto')][string]$Gpu='host')
+param([switch]$Headless,[ValidateSet('host','swiftshader','auto')][string]$Gpu='swiftshader')
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $env:ANDROID_HOME=Join-Path $root '.tools\AndroidSDK'

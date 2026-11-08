@@ -43,7 +43,6 @@ object FreeTVPlayerBridge {
                 val message = JSONObject(raw); id = message.optString("id"); val command = message.getString("command"); val data = message.optJSONObject("data") ?: JSONObject()
                 when (command) {
                     "open" -> {
-                        DetachedProbe.cancel()
                         val current = activity
                         if (current != null) current.open(data)
                         else {
@@ -53,16 +52,9 @@ object FreeTVPlayerBridge {
                         }
                         response(id, true)
                     }
-                    "probe" -> {
-                        val current = activity
-                        if (current != null) { DetachedProbe.cancel(); current.probe(id, data) }
-                        else { val host = UTSAndroid.getUniActivity(); if (host != null) DetachedProbe.start(host, id, data) else response(id, error = "应用尚未就绪") }
-                    }
-                    "commit" -> activity?.commit(id, data) ?: response(id, false)
-                    "rollback" -> response(id, activity?.rollback() ?: false)
-                    "cancelProbe" -> { activity?.discardCandidate(); DetachedProbe.cancel(); response(id, true) }
+                    "sourcePicker" -> response(id, activity?.renderSourcePicker(data) ?: false)
                     "pause" -> { activity?.pausePlayback(); response(id, true) }
-                    "close" -> { activity?.closeFromApp(); response(id, true) }
+                    "close" -> { val current=activity;if(current==null)response(id,true)else current.closeFromApp{response(id,true)} }
                     "ackProgress" -> {
                         val prefs = UTSAndroid.getAppContext()?.getSharedPreferences("freetv-player-v3", Context.MODE_PRIVATE)
                         val current = prefs?.getString("pending", "")
