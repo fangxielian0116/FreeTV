@@ -3,9 +3,14 @@ import { MacCMSSource } from './catalog-source'
 import { currentSource } from './source-store'
 import { catalogCache } from './library'
 import { BUILTIN_SOURCES, normalizeApi } from '@/domain/sources'
+import { POLICY_SOURCE_DEFAULTS } from '@/domain/source-policy'
 import { readLocal, writeLocal } from './storage'
 import { homeCacheKey, type HomeKind } from '@/domain/home'
-const verified = new Set<string>([...BUILTIN_SOURCES.map(source => normalizeApi(source.api)), ...(readLocal<string[]>('freetv:v3:directory-verified') || [])])
+const verified = new Set<string>([
+  ...BUILTIN_SOURCES.map(source => normalizeApi(source.api)),
+  ...POLICY_SOURCE_DEFAULTS.map(source => normalizeApi(source.api)),
+  ...(readLocal<string[]>('freetv:v3:directory-verified') || []),
+])
 class DirectorySource extends MacCMSSource {
   private async qualify(signal?: AbortSignal) {
     const api = normalizeApi(this.source.api)
@@ -14,8 +19,12 @@ class DirectorySource extends MacCMSSource {
     if (!directory.items.length) throw new Error('这个来源尚未确认有可用目录')
     verified.add(api); writeLocal('freetv:v3:directory-verified', [...verified].slice(-128))
   }
-  override async search(keyword: string, options: { page?: number; signal?: AbortSignal } = {}) { await this.qualify(options.signal); return super.search(keyword, options) }
-  override async detail(id: string, signal?: AbortSignal) { await this.qualify(signal); return super.detail(id, signal) }
+  override search(keyword: string, options: { page?: number; signal?: AbortSignal } = {}) {
+    return verified.has(normalizeApi(this.source.api)) ? super.search(keyword, options) : this.qualify(options.signal).then(() => super.search(keyword, options))
+  }
+  override detail(id: string, signal?: AbortSignal) {
+    return verified.has(normalizeApi(this.source.api)) ? super.detail(id, signal) : this.qualify(signal).then(() => super.detail(id, signal))
+  }
 }
 const adapters = new Map<string, DirectorySource>()
 export function adapter(source: SourceDefinition) {

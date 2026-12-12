@@ -16,8 +16,9 @@ export const BUILTIN_SOURCES: SourceDefinition[] = [
   seed('zuidai', '最大', 'https://api.zuidapi.com/api.php/provide/vod/', .65),
   seed('ok', 'OK', 'http://api.okzyw.net/api.php/provide/vod/', .65),
   seed('feifan', '非凡', 'http://api.ffzyapi.com/api.php/provide/vod/', .65, ['非凡(FF)']),
+  seed('feed-c9e831dbeb91', '西瓜2', 'https://xgzy.tv/api.php/provide/vod/', .95),
 ]
-export const DEFAULT_SOURCE = 'xigua'
+export const DEFAULT_SOURCE = 'feed-c9e831dbeb91'
 export const SOURCE_UPSTREAM = 'https://raw.githubusercontent.com/whyyy-404/video_freevip/main/vip-video.user.js'
 export const SOURCE_PROXY = 'https://gh-proxy.com/'
 export function normalizeApi(input: string) {

@@ -17,3 +17,12 @@ test('Remote calls, identifier references, invalid schemes and empty feeds are r
   assert.throws(() => extractSourceFeed('const COLLECT_GROUPS = [window.foo];', BUILTIN_SOURCES), /非静态/)
   assert.throws(() => extractSourceFeed("const COLLECT_GROUPS=[{sec:'采集源',items:[{name:'a',fmt:'maccms10',api:'javascript:bad'}]}]", BUILTIN_SOURCES), /为空/)
 })
+test('Direct usable groups are admitted while slow-proxy groups are skipped', () => {
+  const script = `const COLLECT_GROUPS = [
+    { sec: '采集源', src: '✅ 可用', items: [{ name: '新直连源', api: 'https://fast.example.com', fmt: 'maccms10' }] },
+    { sec: '采集源', src: '✅ 可用 · 自动换接口', items: [{ name: '新联想源', api: 'https://suggest.example.com', fmt: 'maccms10' }] },
+    { sec: '采集源', src: '⚠️ 可用，代理稍慢', items: [{ name: '慢代理源', api: 'https://slow.example.com', fmt: 'maccms10' }] },
+  ];`
+  const sources = extractSourceFeed(script, BUILTIN_SOURCES)
+  assert.deepEqual(sources.map(source => source.name), ['新直连源', '新联想源'])
+})

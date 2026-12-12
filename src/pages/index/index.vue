@@ -29,10 +29,10 @@ import type {WatchProgress} from '@/domain/playback'
 import {bootstrap,restoreNativeProgress} from '@/services/bootstrap'
 import {loadCatalog} from '@/services/catalog'
 import {catalogCache,library} from '@/services/library'
-import {currentSource} from '@/services/source-store'
-import {formatTime} from '@/services/device'
+import {currentSource,recoverDefaultSource,sourceState} from '@/services/source-store'
+import {formatTime,notify} from '@/services/device'
 const items=ref<CatalogItem[]>([]),recent=ref<WatchProgress[]>([]),favorites=ref<CatalogItem[]>([]),keyword=ref(''),category=ref<HomeKind>(savedHomeCategory(readLocal('freetv:v3:home-category'))),tab=ref('discover'),error=ref(''),busy=ref(false),cached=ref(false),next=ref<number|null>(null),posterGeneration=ref(0)
-let generation=0,controller:AbortController|undefined,displayedSource=''
+let generation=0,controller:AbortController|undefined,displayedSource='',autoRecovered=false
 onHide(()=>{generation++;controller?.abort();busy.value=false})
 onLoad(()=>{bootstrap();void reload()});onShow(()=>{restoreNativeProgress();recent.value=library.progress();favorites.value=library.favorites();if(!busy.value&&(!displayedSource||displayedSource!==currentSource().id)){void reload()}});onUnload(()=>{generation++;controller?.abort()})
 async function load(page=1,reset=true){
@@ -42,10 +42,19 @@ async function load(page=1,reset=true){
   try{
     const result=await loadCatalog({page,kind:selectedCategory,signal:requestController.signal,canCommit:()=>current===generation})
     if(current!==generation)return
-    displayedSource=result.source.id
+    displayedSource=result.source.id;autoRecovered=false
     items.value=reset?result.page.items:[...items.value,...result.page.items.filter(x=>!items.value.some(y=>itemKey(y)===itemKey(x)))]
     next.value=result.page.next;cached.value=false
-  }catch(e){if(current===generation)error.value=(e as Error).message}finally{if(current===generation)busy.value=false}
+  }catch(e){
+    if(current!==generation)return
+    if(reset&&page===1&&!requestController.signal.aborted&&!autoRecovered&&sourceState.online){
+      autoRecovered=true
+      const replacement=await recoverDefaultSource(source.id)
+      if(current!==generation)return
+      if(replacement){notify(`当前片库暂不可用，已切换为 ${replacement.name}`);void load(1,true);return}
+    }
+    error.value=(e as Error).message
+  }finally{if(current===generation)busy.value=false}
 }
 function reload(){return load()}function loadMore(){if(next.value&&!busy.value)void load(next.value,false)}function choose(id:HomeKind){if(category.value===id)return;category.value=id;writeLocal('freetv:v3:home-category',id);void reload()}
 function search(){if(TV_BUILD||keyword.value.trim())uni.navigateTo({url:searchUrl(keyword.value)})}function settings(){uni.navigateTo({url:'/pages/settings/settings'})}function showLibrary(){favorites.value=library.favorites();tab.value='library'}

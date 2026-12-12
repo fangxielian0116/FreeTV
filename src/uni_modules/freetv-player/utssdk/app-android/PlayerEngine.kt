@@ -8,10 +8,12 @@ import android.os.Message
 import android.os.SystemClock
 import android.view.View
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -20,8 +22,11 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
@@ -36,6 +41,130 @@ import org.json.JSONObject
 import tv.danmaku.ijk.media.exo2.Exo2PlayerManager
 import tv.danmaku.ijk.media.exo2.IjkExo2MediaPlayer
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+private const val SILENCE_CHUNK_FRAMES = 4096L
+private const val AUDIO_GAP_MIN_US = 35_000L
+private const val AUDIO_GAP_MAX_US = 2_000_000L
+private const val AUDIO_BACKWARD_JUMP_US = -200_000L
+
+// Pad silent PCM frames across sparse audio PTS gaps so AudioTrack stays aligned with video PTS.
+@UnstableApi
+private class SilenceFillingAudioSink(delegate: AudioSink): ForwardingAudioSink(delegate) {
+    private var enabled = false
+    private var sampleRate = 0
+    private var pcmFrameSize = 0
+    private var anchorPtsUs = C.TIME_UNSET
+    private var submittedFrames = 0L
+    private var remainingSilenceFrames = 0L
+    private var activeSilenceBuffer: ByteBuffer? = null
+    private var activeSilenceFrames = 0L
+    private var activeSilencePtsUs = C.TIME_UNSET
+    private var activeRealBuffer: ByteBuffer? = null
+    private var pendingRealFrames = 0L
+    private var silencePool: ByteBuffer? = null
+
+    private fun clearTimingState() {
+        anchorPtsUs = C.TIME_UNSET
+        submittedFrames = 0L
+        remainingSilenceFrames = 0L
+        activeSilenceBuffer = null
+        activeSilenceFrames = 0L
+        activeSilencePtsUs = C.TIME_UNSET
+        activeRealBuffer = null
+        pendingRealFrames = 0L
+    }
+
+    private fun silenceBuffer(frames: Long): ByteBuffer {
+        val bytes = (frames * pcmFrameSize).toInt()
+        val pool = silencePool?.takeIf { it.capacity() >= bytes }
+            ?: ByteBuffer.allocateDirect(bytes).order(ByteOrder.LITTLE_ENDIAN).also { silencePool = it }
+        pool.clear()
+        pool.limit(bytes)
+        return pool
+    }
+
+    private fun drainSilence(): Boolean {
+        while (remainingSilenceFrames > 0L || activeSilenceBuffer != null) {
+            if (activeSilenceBuffer == null) {
+                val chunk = minOf(remainingSilenceFrames, SILENCE_CHUNK_FRAMES)
+                activeSilenceBuffer = silenceBuffer(chunk)
+                activeSilenceFrames = chunk
+            }
+            if (!super.handleBuffer(activeSilenceBuffer!!, activeSilencePtsUs, 1)) return false
+            submittedFrames += activeSilenceFrames
+            remainingSilenceFrames -= activeSilenceFrames
+            activeSilencePtsUs += (activeSilenceFrames * 1_000_000L) / sampleRate
+            activeSilenceBuffer = null
+            activeSilenceFrames = 0L
+        }
+        return true
+    }
+
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        super.configure(inputFormat, specifiedBufferSize, outputChannels)
+        clearTimingState()
+        val linear = Util.isEncodingLinearPcm(inputFormat.pcmEncoding) && inputFormat.pcmEncoding != C.ENCODING_PCM_8BIT
+        val frameSize = if (linear && inputFormat.channelCount > 0) Util.getPcmFrameSize(inputFormat.pcmEncoding, inputFormat.channelCount) else 0
+        enabled = linear && inputFormat.sampleRate > 0 && frameSize > 0
+        sampleRate = if (enabled) inputFormat.sampleRate else 0
+        pcmFrameSize = if (enabled) frameSize else 0
+    }
+
+    override fun handleDiscontinuity() { clearTimingState(); super.handleDiscontinuity() }
+    override fun flush() { clearTimingState(); super.flush() }
+    override fun reset() { clearTimingState(); enabled = false; sampleRate = 0; pcmFrameSize = 0; super.reset() }
+
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        if (activeSilenceBuffer != null || remainingSilenceFrames > 0L) {
+            if (!drainSilence()) return false
+        }
+        if (activeRealBuffer === buffer) {
+            val handled = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            if (handled) {
+                submittedFrames += pendingRealFrames
+                activeRealBuffer = null
+                pendingRealFrames = 0L
+            }
+            return handled
+        }
+        if (!enabled) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        val frames = (buffer.remaining() / pcmFrameSize).toLong()
+        if (frames <= 0L) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        if (anchorPtsUs == C.TIME_UNSET) {
+            anchorPtsUs = presentationTimeUs
+            submittedFrames = 0L
+        } else {
+            val expectedPtsUs = anchorPtsUs + (submittedFrames * 1_000_000L) / sampleRate
+            val gapUs = presentationTimeUs - expectedPtsUs
+            if (gapUs in AUDIO_GAP_MIN_US..AUDIO_GAP_MAX_US) {
+                remainingSilenceFrames = (gapUs * sampleRate) / 1_000_000L
+                activeSilencePtsUs = expectedPtsUs
+                if (!drainSilence()) return false
+            } else if (gapUs < AUDIO_BACKWARD_JUMP_US || gapUs > AUDIO_GAP_MAX_US) {
+                anchorPtsUs = presentationTimeUs
+                submittedFrames = 0L
+            }
+        }
+        activeRealBuffer = buffer
+        pendingRealFrames = frames
+        val handled = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        if (handled) {
+            submittedFrames += frames
+            activeRealBuffer = null
+            pendingRealFrames = 0L
+        }
+        return handled
+    }
+}
+
+@UnstableApi
+private class SyncedRenderersFactory(context: Context): DefaultRenderersFactory(context) {
+    init { setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON) }
+    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? =
+        super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)?.let { SilenceFillingAudioSink(it) }
+}
 
 private val cacheableMediaPath = Regex("\\.(ts|m4s|mp4|mkv|webm|aac|mp3)$", RegexOption.IGNORE_CASE)
 
@@ -153,6 +282,7 @@ internal class FreeTVEngine(private val stats: EngineStats): Exo2PlayerManager()
         val dataSource = DataSource.Factory { PlaybackDataSource(stats,http,cached) }
         val wrapper = getMediaPlayer() as IjkExo2MediaPlayer
         wrapper.setCache(false)
+        wrapper.setRendererFactory(SyncedRenderersFactory(app))
         wrapper.setMediaSource(DefaultMediaSourceFactory(dataSource).createMediaSource(MediaItem.fromUri(model.url)))
         fun attach(attempt: Int) {
             if(getMediaPlayer() !== wrapper) return

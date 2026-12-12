@@ -2,7 +2,9 @@ import { reactive } from 'vue'
 import { indexTitle, mergeTitles, parseTitleCatalog, suggestTitles, type IndexedTitle, type TitleSuggestion, type TitleCatalogPage } from '@/domain/title-index'
 import bundledTitles from '@/data/tv-title-seed.json'
 import { sha256 } from '@/domain/config-feed'
-import { BUILTIN_SOURCES } from '@/domain/sources'
+import { BUILTIN_SOURCES, DEFAULT_SOURCE, normalizeApi } from '@/domain/sources'
+import { withQuery } from '@/domain/http-url'
+import { currentSource } from './source-store'
 import { readLocal, writeLocal } from './storage'
 import { requestText } from './http'
 import { AbortController } from '@/platform/cancellation'
@@ -15,7 +17,7 @@ interface Snapshot {
 }
 interface Envelope { body: string; hash: string }
 const KEY = 'freetv:v3:hot-titles'
-const API = BUILTIN_SOURCES.find(source=>source.id==='xigua')!.api
+const API = BUILTIN_SOURCES.find(source => source.id === DEFAULT_SOURCE)!.api
 const HOUR = 3600000, RETRY_INTERVAL = 6*HOUR, REQUEST_LIMIT = 24
 const stopped = new Error('paused'), budget = new Error('budget')
 export const titleSyncState = reactive({ busy: false, count: 0, updatedAt: 0, completed: 0, message: '' })
@@ -26,7 +28,7 @@ const empty = ():Snapshot=>({version:2,generation:0,rows:[],startedAt:0,complete
 // again before backfilling. Never infer an old-time boundary from a page number alone.
 export function createTitleIndex(deps: {
   read: (key: string) => unknown; write: (key: string, value: unknown) => void
-  request: typeof requestText; now?: () => number; wait?: (ms: number) => Promise<void>; seed?: TitleSuggestion[]
+  request: typeof requestText; now?: () => number; wait?: (ms: number) => Promise<void>; seed?: TitleSuggestion[]; api?: () => string
 }) {
   const now = deps.now || Date.now, wait = deps.wait || (ms => new Promise(resolve => setTimeout(resolve, ms)))
   let snapshot=empty(), indexed:IndexedTitle[]=[], searchable:IndexedTitle[]=[], hydrated=false, paused=true, started=false, pending=false
@@ -79,7 +81,9 @@ export function createTitleIndex(deps: {
     // h is coarse. Exact timestamps are checked locally, with an hour of overlap.
     const hours=since===undefined?'':`&h=${Math.max(1,Math.ceil((now()-since)/HOUR))}`
     requestAt=now();requests++;titleSyncState.completed=requests
-    const response=await deps.request(`${API}?ac=list&pg=${number}${hours}`,{signal,timeout:10000,headers:{'Cache-Control':'no-cache'},maxBytes:512*1024})
+    const base = deps.api ? deps.api() : API
+    const url = deps.api ? withQuery(normalizeApi(base), { ac: 'list', pg: number, ...(since === undefined ? {} : { h: Math.max(1, Math.ceil((now() - since) / HOUR)) }) }) : `${base}?ac=list&pg=${number}${hours}`
+    const response=await deps.request(url,{signal,timeout:10000,headers:{'Cache-Control':'no-cache'},maxBytes:512*1024})
     if(paused||signal.aborted)throw stopped
     if(response.status!==200)throw Error('片名暂时无法更新')
     const result=parseTitleCatalog(response.text,now())
@@ -155,7 +159,7 @@ export function createTitleIndex(deps: {
   }
 }
 const seed=bundledTitles.map(([title,type],rank):TitleSuggestion=>({id:`seed-${rank}`,title,type:type==='movie'?'movie':'tv',rank:10000+rank,seenAt:0}))
-export const hotTitles=createTitleIndex({read:readLocal,write:writeLocal,request:requestText,seed})
+export const hotTitles=createTitleIndex({read:readLocal,write:writeLocal,request:requestText,seed,api:()=>currentSource().api})
 let foreground=false,playing=false
 export function setTitleForeground(value:boolean){foreground=value;if(value&&!playing)void hotTitles.resume();else hotTitles.pause()}
 export function setTitlePlayback(value:boolean){playing=value;if(value)hotTitles.pause();else if(foreground)void hotTitles.resume()}

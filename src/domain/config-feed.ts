@@ -55,6 +55,7 @@ export function extractSourceFeed(script: string, existing: SourceDefinition[]):
   const sources = new Map<string, SourceDefinition>()
   for (const group of groups) {
     if (!['采集源', 'EcoHub'].includes(group.sec) || !Array.isArray(group.items)) continue
+    if (typeof group.src === 'string' && /代理|稍慢|失效|不可用|❌/.test(group.src)) continue
     for (const item of group.items) {
       if (item.fmt !== 'maccms10' || typeof item.name !== 'string' || typeof item.api !== 'string' || !item.api) continue
       let api: string; try { api = normalizeApi(item.api) } catch { continue }

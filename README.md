@@ -19,7 +19,7 @@ FreeTV 使用 uni-app、Vue 3 和 TypeScript 构建界面，通过 UTS/Kotlin �
 
 在 GitHub Releases 下载已签名的 APK。[下载最新版](https://github.com/fangxielian0116/FreeTV/releases/latest)
 
-当前版本 **0.3.5（305）**：[手机 APK](https://github.com/fangxielian0116/FreeTV/releases/download/v0.3.5/FreeTV-0.3.5-phone.apk) · [TV APK](https://github.com/fangxielian0116/FreeTV/releases/download/v0.3.5/FreeTV-0.3.5-tv.apk)。两个安装包由 GitHub Actions 在线构建并沿用原签名。
+当前版本 **0.3.8（308）**：[手机 APK](https://github.com/fangxielian0116/FreeTV/releases/download/v0.3.8/FreeTV-0.3.8-phone.apk) · [TV APK](https://github.com/fangxielian0116/FreeTV/releases/download/v0.3.8/FreeTV-0.3.8-tv.apk)。两个安装包由 GitHub Actions 在线构建并沿用原签名。
 
 - **Android 手机**用 `FreeTV-<版本>-phone.apk`，支持触屏操作。
 - **Android TV** 用 `FreeTV-<版本>-tv.apk`，支持遥控器和电视桌面入口。
@@ -28,22 +28,22 @@ FreeTV 使用 uni-app、Vue 3 和 TypeScript 构建界面，通过 UTS/Kotlin �
 
 ## 功能
 
-- **国内外影视资源**：保留开发阶段直连验证后的 18 个来源，涵盖电影、电视剧、综艺和动漫，使用固定顺序展示。
+- **国内外影视资源**：保留开发阶段直连验证后的 18 个精选来源作为优先顺序，涵盖电影、电视剧、综艺和动漫，并支持同步上游新增直连可用源。
 - **目录与搜索**：分类浏览、搜索、详情和选集；默认片库手动选择；可主动搜索其他来源，结果按来源分组。
-- **原生播放**：播放、暂停、倍速、切集、进度保存和自动播放下一集。
+- **原生播放**：播放、暂停、倍速、切集、进度保存、音频空隙静音对齐和自动播放下一集。
 - **本机记录**：收藏、观看历史和进度保存在设备上，并绑定对应来源。
-- **手动换源**：播放器内搜索同片资源、选集续播，按整部影片记住来源，不改变默认片库；只展示本次搜到资源的候选，无运行时测速或自动切源。
+- **手动换源**：播放器内搜索同片资源、选集续播，按整部影片记住来源，不改变默认片库；只展示本次搜到资源的候选，无运行时测速或播放中自动切源。
 - **手机交互**：换源采用紧凑触屏布局；暂停时显示控制栏，按钮按下反馈，不保留遥控选中状态。
 - **TV 交互**：横屏界面、无缩放的方向键焦点、可滚动剧情、原生播放器按键；继续观看按下键可到换源，再到线路与选集。
 - **TV 片名联想**：支持繁简、全拼和简拼，离线词库与增量收录共同检索；累计条数不设上限，每轮新片最多八页、旧片最多六页，连同定位最多 24 次请求，未完成下轮继续。
-- **配置更新**：静态片源清单、双快照回退，失败保留最近有效配置。
+- **配置更新**：支持同步上游 `video_freevip` 新增可用源（精选 18 源优先、过滤已知淘汰接口）、双快照回退；默认片库被下线或探活不可用时自动顺位切换。
 
 ## 平台与状态
 
 | 目标 | 源码版本 | 说明 |
 | --- | --- | --- |
-| Android 手机 | 0.3.5 / 305 | 触屏界面、原生播放器 |
-| Android TV | 0.3.5 / 305 | 横屏界面、遥控器交互 |
+| Android 手机 | 0.3.8 / 308 | 触屏界面、原生播放器 |
+| Android TV | 0.3.8 / 308 | 横屏界面、遥控器交互 |
 | H5 | 开发预览 | 页面调试，不能替代 Android 原生播放验收 |
 
 手机与 TV 已完成模拟器验收，并经用户安装试用确认正常。
@@ -125,6 +125,7 @@ docs/                            构建、交互和实现说明
 - [手机与 TV 的共享功能](docs/shared-mobile-tv.md)
 - [播放器、手动换源与开发测速](docs/playback.md)
 - [18个来源的固定排名与筛选规则](docs/source-selection-20261107.md)
+- [2026-12-12 来源同步、筛选与音频对齐说明](docs/source-selection-20261212.md)
 - [TV 片名增量同步与每轮预算](docs/title-index-incremental-20261108.md)
 
 提交改动前运行 `npm run typecheck` 和 `npm test`；涉及原生代码时，还需对应资源构建、APK 打包和设备验收。报告问题时附上版本、设备型号、复现步骤及去除敏感信息后的日志。
